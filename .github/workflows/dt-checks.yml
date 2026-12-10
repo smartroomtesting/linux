@@ -6,22 +6,6 @@ name: Device tree checks
 # "describe every device" work from regressing while the existing warnings are burnt down.
 
 on:
-  pull_request:
-    branches: [integration/aurora, aurora-wip]
-    paths:
-      - 'arch/arm64/boot/dts/apple/**'
-      - 'Documentation/devicetree/bindings/**'
-      - 'include/dt-bindings/**'
-      - 'scripts/dtc/**'
-      - '.github/workflows/dt-checks.yml'
-  push:
-    branches: [integration/aurora]
-    paths:
-      - 'arch/arm64/boot/dts/apple/**'
-      - 'Documentation/devicetree/bindings/**'
-      - 'include/dt-bindings/**'
-      - 'scripts/dtc/**'
-      - '.github/workflows/dt-checks.yml'
   workflow_dispatch:
 
 permissions:

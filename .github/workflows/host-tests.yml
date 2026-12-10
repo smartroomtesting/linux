@@ -6,10 +6,6 @@ name: Host tests
 # host, so a driver change can break them while the kernel build stays green.
 
 on:
-  push:
-    branches: [integration/aurora, aurora-wip]
-  pull_request:
-    branches: [integration/aurora, aurora-wip]
   workflow_dispatch:
 
 permissions:

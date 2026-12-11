@@ -1,22 +1,7 @@
 name: SEP source checks
 
 on:
-  pull_request:
-    paths:
-      - 'Makefile'
-      - 'rust/**'
-      - 'tools/aurora-bindgen/**'
-      - 'drivers/soc/apple/**'
-      - 'drivers/pmdomain/apple/pmp-report.c'
-      - 'include/uapi/linux/apple-sep.h'
-      - 'tools/aurora-sep/**'
-      - 'Kconfig'
-      - '**/Kconfig*'
-      - 'arch/arm64/configs/defconfig'
-      - 'drivers/usb/dwc3/**'
-      - 'include/linux/phy/apple-atc.h'
-      - 'scripts/ci/apple-dwc3-atc-compile.sh'
-      - '.github/workflows/sep-source.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read

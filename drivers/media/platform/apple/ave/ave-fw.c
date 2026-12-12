@@ -13,6 +13,7 @@
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/hex.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
@@ -26,6 +27,7 @@
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
@@ -65,9 +67,10 @@ static int ave_fw_chosen_crc(struct ave_dev *ave, const char *name, u32 *crc)
 }
 
 /*
- * A loader that hands over several encoders puts aurora,crc32 on each
- * reservation: one /chosen DATA CRC cannot name two DATA images. Without
- * it, the /chosen property is used as before.
+ * A loader that hands over several encoders puts aurora,ave-{text,data}-crc32
+ * on each encoder node (upstream aura) or aurora,crc32 on each memory-region
+ * reservation (legacy fork): one /chosen DATA CRC cannot name two DATA images.
+ * Without either per-encoder property, /chosen is used as before.
  */
 static int ave_fw_expect_crc(struct ave_dev *ave, unsigned int index,
 			     const char *chosen_name, u32 *crc)
@@ -75,6 +78,18 @@ static int ave_fw_expect_crc(struct ave_dev *ave, unsigned int index,
 	struct device_node *np;
 	const char *str;
 	int ret;
+
+	ret = of_property_read_string(ave->dev->of_node, chosen_name, &str);
+	if (!ret) {
+		u8 be[4];
+
+		if (strlen(str) != 8 || hex2bin(be, str, sizeof(be)))
+			return -EINVAL;
+		*crc = get_unaligned_be32(be);
+		return 0;
+	}
+	if (ret != -EINVAL)
+		return ret;
 
 	np = of_parse_phandle(ave->dev->of_node, "memory-region", index);
 	if (!np)

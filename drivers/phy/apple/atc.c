@@ -7451,6 +7451,26 @@ static struct apple_atcphy *atcphy_from_usb2_phy(struct phy *phy)
 	return phy_get_drvdata(phy);
 }
 
+static struct apple_atcphy *atcphy_from_usb3_phy(struct phy *phy)
+{
+	if (!phy || phy->ops != &apple_atc_usb3_phy_ops)
+		return NULL;
+	return phy_get_drvdata(phy);
+}
+
+bool apple_atcphy_usb3_pipe_active(struct phy *usb3_phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_usb3_phy(usb3_phy);
+
+	if (!atcphy)
+		return false;
+
+	guard(mutex)(&atcphy->lock);
+	return atcphy->pipe_state == ATCPHY_PIPEHANDLER_STATE_USB3 &&
+	       !atcphy->pipe_pending;
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_usb3_pipe_active);
+
 /*
  * After a sleep in place the PHY goes back to what the mux last asked for. The wake set the
  * block up in its mode again and the controller's core routed the PIPE, so a mux update is

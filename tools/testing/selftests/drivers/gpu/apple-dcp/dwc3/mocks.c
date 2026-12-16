@@ -103,6 +103,7 @@ struct dwc3_apple {
 	/* J714s only: the start after a sleep waits for its Type-C PHY; never set here. */
 	bool sleep_phy_wait, sleep_phy_pending;
 	bool dt_dis_u3_susphy;
+	bool resume_usb3_route;
 	unsigned long usb2_power_off_pending, usb3_power_off_pending;
 	/* The PM sleep epoch (dwc3_apple_pm_notify()); the fixtures stay IDLE. */
 	int sleep_pm_lock;
@@ -393,6 +394,12 @@ static int dwc3_host_init(struct dwc3 *d)
 		pipe_regs[PIPEHANDLER_LOCK_ACK / 4] = PIPEHANDLER_LOCK_EN;
 	}
 	return host_init_error;
+}
+
+/* The xHCI start and its USB3 routing; atc-t8132-usb3 models them. */
+static int dwc3_apple_host_start(struct dwc3_apple *a)
+{
+	return dwc3_host_init(&a->dwc);
 }
 static int dwc3_gadget_init(struct dwc3 *d)
 {

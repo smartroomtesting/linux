@@ -58,6 +58,34 @@ static void atcphy_test_target_mode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atcphy_typec_target_mode(atcphy, &state), APPLE_ATCPHY_MODE_OFF);
 }
 
+static void atcphy_test_usb3_pipe_active(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc(test, false);
+	struct phy usb3_phy = { .ops = &apple_atc_usb3_phy_ops };
+	struct phy usb2_phy = { .ops = &apple_atc_usb2_phy_ops };
+
+	mutex_init(&atcphy->lock);
+	phy_set_drvdata(&usb3_phy, atcphy);
+	phy_set_drvdata(&usb2_phy, atcphy);
+
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_usb3_pipe_active(NULL));
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_usb3_pipe_active(&usb2_phy));
+
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	atcphy->pipe_pending = false;
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_usb3_pipe_active(&usb3_phy));
+
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB4;
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_usb3_pipe_active(&usb3_phy));
+
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	atcphy->pipe_pending = true;
+	KUNIT_EXPECT_FALSE(test, apple_atcphy_usb3_pipe_active(&usb3_phy));
+
+	atcphy->pipe_pending = false;
+	KUNIT_EXPECT_TRUE(test, apple_atcphy_usb3_pipe_active(&usb3_phy));
+}
+
 /* A port behind a fixed hub keeps USB2 for its hub whenever a mode turns the PHY off */
 static void atcphy_test_target_mode_fixed_hub(struct kunit *test)
 {
@@ -1423,6 +1451,7 @@ static struct kunit_case atcphy_mux_test_cases[] = {
 	KUNIT_CASE(atcphy_test_locked_safe_after_poweroff),
 	KUNIT_CASE(atcphy_test_safe_live_pipe),
 	KUNIT_CASE(atcphy_test_usb2_init_after_safe),
+	KUNIT_CASE(atcphy_test_usb3_pipe_active),
 	{}
 };
 

@@ -21,6 +21,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeup.h>
 #include <linux/reset.h>
+#include <linux/sched.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/soc/apple/tunable.h>
@@ -190,6 +191,16 @@ struct dwc3_apple {
 	bool pre_core_rpm;
 	bool dt_dis_u3_susphy;
 	bool sleep_ddr;
+	/*
+	 * A host's USB3 PHY is routed from xHCI's probe, see dwc3_apple_usb3_host_route(): the
+	 * task that runs that probe under the glue lock, whether the routing is still owed, and
+	 * its result (-EINPROGRESS until the SuperSpeed root hub was set up).
+	 */
+	struct task_struct *host_start_task;
+	bool usb3_host_owed;
+	int usb3_host_ret;
+	/* Resume re-init deferred USB3 PHY routing across a state-lost xhci_reset(). */
+	bool resume_usb3_route;
 	struct notifier_block pm_nb;
 	/* Kept through a deep sleep, with the PHY's hibernation, and the GUID it had. */
 	bool sleep_in_place;
@@ -487,7 +498,7 @@ static void dwc3_apple_set_ptrcap(struct dwc3_apple *appledwc, u32 mode)
  * device stay, so xHCI can restore its saved state, or start over. Runs in the resume,
  * while nothing else touches the core.
  */
-static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
+static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc, bool route_usb3)
 {
 	struct dwc3 *dwc = &appledwc->dwc;
 	int i, ret;
@@ -510,6 +521,14 @@ static int dwc3_apple_core_reinit(struct dwc3_apple *appledwc)
 	dwc3_apple_setup_hibernation(appledwc);
 	dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
 	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
+	if (!route_usb3) {
+		/*
+		 * Keep SUSPHY clear on the dummy PIPE through xhci_reset() (HCRST);
+		 * dwc3_apple_post_host_resume() enables SUSPHY and routes USB3 afterwards.
+		 */
+		dwc3_enable_susphy(dwc, false);
+		return 0;
+	}
 	dwc3_enable_susphy(dwc, true);
 	/* A PHY that came back in a USB3 mode routes the PIPE to it now, before xHCI starts. */
 	ret = phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);
@@ -567,12 +586,13 @@ static int dwc3_apple_tunnel_resume(struct dwc3_apple *appledwc)
 	appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_LOST;
 	ret = reset_control_deassert(appledwc->reset);
 	if (!ret)
-		ret = dwc3_apple_core_reinit(appledwc);
+		ret = dwc3_apple_core_reinit(appledwc, false);
 	if (ret) {
 		dev_err(appledwc->dev, "not resuming xHCI after the router's sleep, the core is not set up: %d\n",
 			ret);
 		return ret;
 	}
+	WRITE_ONCE(appledwc->resume_usb3_route, true);
 	appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_REINIT;
 	dev_info(appledwc->dev, "USB host's core lost in the router's sleep: set up again, xHCI starts over\n");
 	return 1;
@@ -608,7 +628,7 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 			       DWC3_APPLE_PIPE_PHY_READY_US))
 		dev_warn(appledwc->dev, "PIPE PHY not ready after the sleep: %#x\n", val);
 	if (!ret && dwc3_readl(dwc, DWC3_GUID) != DWC3_APPLE_SLEEP_GUID) {
-		ret = dwc3_apple_core_reinit(appledwc);
+		ret = dwc3_apple_core_reinit(appledwc, !lost);
 		if (!ret && !lost) {
 			appledwc->sleep_reinit = true;
 			dev_dbg(appledwc->dev,
@@ -616,6 +636,7 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 			return 0;
 		}
 		if (!ret) {
+			WRITE_ONCE(appledwc->resume_usb3_route, true);
 			appledwc->sleep_reinit = true;
 			dev_dbg(appledwc->dev,
 				"core and its always-on side lost power in the sleep: set up again, xHCI starts over\n");
@@ -628,8 +649,32 @@ static int dwc3_apple_pre_host_resume(struct dwc3 *dwc)
 	return ret;
 }
 
+/* Finish USB3 PHY routing deferred across a state-lost xhci_reset() during resume. */
+static int dwc3_apple_post_host_resume(struct dwc3 *dwc)
+{
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+	int ret;
+
+	if (!READ_ONCE(appledwc->resume_usb3_route))
+		return 0;
+	WRITE_ONCE(appledwc->resume_usb3_route, false);
+
+	dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
+	dwc3_enable_susphy(dwc, true);
+	ret = phy_set_mode(appledwc->usb3_phy, PHY_MODE_USB_HOST);
+	if (ret)
+		dev_warn(appledwc->dev, "USB3 PHY setup failed after the sleep, USB2 only, err=%d\n",
+			 ret);
+
+	return 0;
+}
+
+static int dwc3_apple_usb3_host_route(struct dwc3 *dwc);
+
 static const struct dwc3_glue_ops dwc3_apple_glue_ops = {
 	.pre_host_resume = dwc3_apple_pre_host_resume,
+	.post_host_resume = dwc3_apple_post_host_resume,
+	.usb3_host_route = dwc3_apple_usb3_host_route,
 };
 
 static bool dwc3_apple_host_before_core_init(struct dwc3_apple *appledwc,
@@ -745,6 +790,7 @@ static int dwc3_apple_core_stop(struct dwc3_apple *appledwc)
 	int i, ret;
 
 	lockdep_assert_held(&appledwc->lock);
+	WRITE_ONCE(appledwc->resume_usb3_route, false);
 	if (appledwc->core_active) {
 		if (!appledwc->core_exit_pending) {
 			/* The PHY hands the PIPE back in P3, as it took it over */
@@ -907,7 +953,10 @@ static int dwc3_apple_core_start(struct dwc3_apple *appledwc, enum dwc3_apple_st
 
 /*
  * The T6040 core came up against the dummy PHY: reset its USB3 PIPE side once the PIPE has
- * moved, as the tested bring-up does (USB2 is not affected).
+ * moved, as the tested bring-up does (USB2 is not affected). A T8103-family core whose
+ * xhci_reset() ran on the dummy PHY does not resynchronise its USB3 side with the PHY routed
+ * afterwards either: its SuperSpeed root port stays in reset in Rx.Detect (PORTSC.PR) and
+ * every partner falls back to USB2.
  */
 static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc)
 {
@@ -921,25 +970,41 @@ static void dwc3_apple_usb3_pipe_reset(struct dwc3_apple *appledwc)
 	msleep(100);
 }
 
-/* Select the role in the core and route the USB3 PHY, before xhci or the gadget is started */
-static int dwc3_apple_set_role(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
+/*
+ * T8103-generation cores (T8103, T600x, T8112, T602x) route their host USB3 PHY after
+ * xhci_reset() completes on the dummy PIPE, and must pulse GUSB3PIPECTL.PHYSOFTRST once
+ * the PIPE moves. Newer generations also fall back to "apple,t8103-dwc3" in DT and do not
+ * need this reset.
+ */
+static bool dwc3_apple_needs_host_pipe_reset(struct device *dev)
 {
-	bool host = state == DWC3_APPLE_HOST;
+	struct device_node *np = dev->of_node;
+
+	if (of_device_is_compatible(np, "apple,t8122-dwc3") ||
+	    of_device_is_compatible(np, "apple,t6030-dwc3") ||
+	    of_device_is_compatible(np, "apple,t6031-dwc3") ||
+	    of_device_is_compatible(np, "apple,t8132-dwc3") ||
+	    of_device_is_compatible(np, "apple,t6040-dwc3") ||
+	    of_device_is_compatible(np, "apple,t8140-dwc3") ||
+	    of_device_is_compatible(np, "apple,t8142-dwc3") ||
+	    of_device_is_compatible(np, "apple,t6050-dwc3"))
+		return false;
+
+	return of_device_is_compatible(np, "apple,t8103-dwc3");
+}
+
+/*
+ * Route the USB3 PHY for the role. This platform requires SUSPHY to be enabled already in order
+ * to properly configure the PHY and switch dwc3's PIPE interface to the USB3 PHY.
+ */
+static int dwc3_apple_route_usb3(struct dwc3_apple *appledwc, enum phy_mode mode)
+{
+	bool host = mode == PHY_MODE_USB_HOST;
 	int ret;
 
 	lockdep_assert_held(&appledwc->lock);
 
-	appledwc->dwc.dr_mode = host ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
-	dwc3_apple_set_ptrcap(appledwc, host ? DWC3_GCTL_PRTCAP_HOST : DWC3_GCTL_PRTCAP_DEVICE);
-	/*
-	 * This platform requires SUSPHY to be enabled here already in order to properly
-	 * configure the PHY and switch dwc3's PIPE interface to USB3 PHY. The USB2 PHY's
-	 * device mode and the T8132 host role were selected in dwc3_apple_core_start();
-	 * other host roles are selected by the xHCI root hub as it starts.
-	 */
-	appledwc->dwc.dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
-	dwc3_enable_susphy(&appledwc->dwc, true);
-	ret = phy_set_mode(appledwc->usb3_phy, host ? PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE);
+	ret = phy_set_mode(appledwc->usb3_phy, mode);
 	if (ret) {
 		/*
 		 * A failed T8132 BIST or PIPE handoff must not start xHCI. Neither must a failed
@@ -961,11 +1026,118 @@ static int dwc3_apple_set_role(struct dwc3_apple *appledwc, enum dwc3_apple_stat
 		 */
 		appledwc->dwc.dis_u3_susphy_quirk = true;
 		dwc3_enable_susphy(&appledwc->dwc, true);
-	} else if (appledwc->usb3_phy &&
-		   of_device_is_compatible(appledwc->dev->of_node, "apple,t6040-dwc3")) {
+	} else if (host && appledwc->usb3_phy &&
+		   (of_device_is_compatible(appledwc->dev->of_node, "apple,t6040-dwc3") ||
+		    (dwc3_apple_needs_host_pipe_reset(appledwc->dev) &&
+		     apple_atcphy_usb3_pipe_active(appledwc->usb3_phy)))) {
+		/*
+		 * T6040 pulses PHYSOFTRST before xHCI starts; T8103-family cores pulse it after
+		 * deferred host routing only when the PIPE actually landed on native USB3 (not
+		 * DUMMY for USB2/4-lane DP, nor USB4/Thunderbolt).
+		 */
 		dwc3_apple_usb3_pipe_reset(appledwc);
 	}
 	return 0;
+}
+
+/*
+ * Select the role in the core, and route the USB3 PHY before the gadget or xHCI starts unless
+ * dwc3_apple_usb3_mode_before_start() leaves a host's routing to dwc3_apple_usb3_host_route().
+ */
+static int dwc3_apple_set_role(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
+{
+	bool host = state == DWC3_APPLE_HOST;
+	bool pipe_reset = host && appledwc->usb3_phy &&
+			  of_device_is_compatible(appledwc->dev->of_node, "apple,t6040-dwc3");
+	enum phy_mode mode;
+	int ret;
+
+	lockdep_assert_held(&appledwc->lock);
+
+	ret = dwc3_apple_usb3_mode_before_start(state, pipe_reset, &mode);
+	if (ret)
+		return ret;
+
+	appledwc->dwc.dr_mode = host ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
+	dwc3_apple_set_ptrcap(appledwc, host ? DWC3_GCTL_PRTCAP_HOST : DWC3_GCTL_PRTCAP_DEVICE);
+	appledwc->dwc.dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
+	/*
+	 * A routing left to xHCI keeps SUSPHY clear through xhci_reset() on the dummy PIPE:
+	 * dwc3_xhci_plat_start() enables it once that reset has completed.
+	 */
+	appledwc->usb3_host_owed = host && mode == PHY_MODE_INVALID;
+	dwc3_enable_susphy(&appledwc->dwc, !appledwc->usb3_host_owed);
+	if (appledwc->usb3_host_owed)
+		return 0;
+
+	return dwc3_apple_route_usb3(appledwc, mode);
+}
+
+/*
+ * Runs from xHCI's probe as its SuperSpeed root hub is set up: after xhci_reset() (USBCMD.HCRST)
+ * has completed on the dummy PIPE, with SUSPHY enabled, and before xhci_run() starts the
+ * controller. The root hub leaves the USB3 PHY alone (see dwc3_host_init()), so routing the
+ * live PIPE here cannot expose a SuperSpeed link handshake to that reset, and an error both
+ * stops xHCI before it starts and reaches dwc3_apple_host_start(). Only the probe that
+ * dwc3_apple_host_start() runs under the glue lock routes; any other one, such as a probe
+ * the driver core ran asynchronously, is refused, and dwc3_apple_host_start() probes again.
+ */
+static int dwc3_apple_usb3_host_route(struct dwc3 *dwc)
+{
+	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+
+	if (READ_ONCE(appledwc->host_start_task) != current)
+		return -EBUSY;
+
+	lockdep_assert_held(&appledwc->lock);
+	appledwc->usb3_host_ret = 0;
+	if (appledwc->usb3_host_owed)
+		appledwc->usb3_host_ret = dwc3_apple_route_usb3(appledwc, PHY_MODE_USB_HOST);
+	appledwc->usb3_host_owed = false;
+
+	return appledwc->usb3_host_ret;
+}
+
+/*
+ * Start xHCI, with its USB3 PHY routed. dwc3_host_init() does not report a failed xHCI probe
+ * (platform_device_add() ignores it), and the driver core may have left that probe to run
+ * asynchronously, or to a driver not registered yet: bind it here, so that the routing's
+ * result is known and nothing routes the PIPE later without the glue lock. A probe that has
+ * routed it is not repeated, as its xhci_reset() would then run on the live PIPE.
+ */
+static int dwc3_apple_host_start(struct dwc3_apple *appledwc)
+{
+	struct dwc3 *dwc = &appledwc->dwc;
+	bool bound = false;
+	int ret;
+
+	lockdep_assert_held(&appledwc->lock);
+
+	appledwc->usb3_host_ret = -EINPROGRESS;
+	WRITE_ONCE(appledwc->host_start_task, current);
+	ret = dwc3_host_init(dwc);
+	if (!ret) {
+		scoped_guard(device, &dwc->xhci->dev)
+			bound = device_is_bound(&dwc->xhci->dev);
+		if (!bound && appledwc->usb3_host_ret == -EINPROGRESS)
+			bound = device_attach(&dwc->xhci->dev) > 0;
+	}
+	WRITE_ONCE(appledwc->host_start_task, NULL);
+	if (ret)
+		return ret;
+
+	ret = appledwc->usb3_host_ret;
+	/* No SuperSpeed root hub was set up: xHCI has none, or no driver has bound it yet. */
+	if (ret == -EINPROGRESS)
+		ret = bound ? 0 : -EPROBE_DEFER;
+	else if (!ret && !bound)
+		ret = -ENODEV;
+	if (ret) {
+		/* dwc3_host_exit() lets the USB3 PHY into P3 for the PIPE handback */
+		dwc->dis_u3_susphy_quirk = appledwc->dt_dis_u3_susphy;
+		dwc3_host_exit(dwc);
+	}
+	return ret;
 }
 
 /*
@@ -1008,7 +1180,7 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 
 	switch (state) {
 	case DWC3_APPLE_HOST:
-		ret = dwc3_host_init(&appledwc->dwc);
+		ret = dwc3_apple_host_start(appledwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize host, ret=%d\n", ret);
 			goto core_exit;
@@ -1528,7 +1700,7 @@ static void dwc3_apple_tunnel_work(struct work_struct *work)
 	if (appledwc->sleep_tunnel_result == APPLE_T6050_CIO_USB_LOST) {
 		ret = reset_control_deassert(appledwc->reset);
 		if (!ret)
-			ret = dwc3_apple_core_reinit(appledwc);
+			ret = dwc3_apple_core_reinit(appledwc, true);
 		if (ret) {
 			dev_err(appledwc->dev, "USB host's core not back after the router's sleep (%d): left as it is, sleeps refused\n",
 				ret);
@@ -2033,3 +2205,4 @@ module_platform_driver(dwc3_apple_driver);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");
 MODULE_DESCRIPTION("DesignWare DWC3 Apple Silicon Glue Driver");
+MODULE_SOFTDEP("pre: xhci_plat_hcd");

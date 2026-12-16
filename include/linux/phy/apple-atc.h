@@ -55,6 +55,9 @@ int apple_atcphy_cio_prepare(struct phy *phy);
 int apple_atcphy_cio_off(struct phy *phy);
 int apple_atcphy_cio_on(struct phy *phy);
 int apple_atcphy_cio_finish(struct phy *phy);
+
+/* Whether @usb3_phy belongs to phy-apple-atc and its PIPE is routed to native USB3. */
+bool apple_atcphy_usb3_pipe_active(struct phy *usb3_phy);
 #else
 static inline int apple_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
@@ -106,6 +109,11 @@ static inline int apple_atcphy_cio_on(struct phy *phy)
 static inline int apple_atcphy_cio_finish(struct phy *phy)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline bool apple_atcphy_usb3_pipe_active(struct phy *usb3_phy)
+{
+	return false;
 }
 
 #endif

@@ -113,6 +113,7 @@ struct ave_dev {
 	bool mctf_pool_crc_valid;
 	bool witness_unusable;
 	u32 mctf_pool_changed;
+	int usage;
 };
 
 /* ave_session_attach(): the firmware is running; Open is answered. */
@@ -445,3 +446,14 @@ static int ave_cmd_config(struct ave_dev *ave)
 {
 	abort();
 }
+
+static inline void ave_usage_frame_begin(int *u) { (void)u; }
+static inline void ave_usage_frame_done(int *u) { (void)u; }
+static inline void ave_usage_session_begin(int *u) { (void)u; }
+static inline void ave_usage_session_end(int *u, unsigned int abandoned)
+{
+	(void)u;
+	(void)abandoned;
+}
+
+static inline void ave_usage_cancel_all(int *u) { (void)u; }

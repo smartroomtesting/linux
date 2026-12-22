@@ -1032,8 +1032,6 @@ static int dcp_desktop_shmem_setup(struct apple_dcp *dcp,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con);
-
 bool dcp_is_external_h17p(struct apple_dcp *dcp)
 {
 	return dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL;
@@ -5130,7 +5128,7 @@ out:
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
 }
 
-VISIBLE_IF_KUNIT void disconnected_hpd_event(struct apple_connector *con)
+void disconnected_hpd_event(struct apple_connector *con)
 {
 	struct platform_device *pdev;
 

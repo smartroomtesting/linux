@@ -94,9 +94,11 @@ struct dcp_hdmi {
 	bool announced;
 	/* Under lock. */
 	struct dcp_hdmi_blink blink;
+	struct dcp_hdmi_zero_modes zero_modes;
 	/* Orders a held unplug's report against the firmware's replug. */
 	struct mutex unplug_lock;
 	struct delayed_work unplug_work;
+	struct delayed_work zero_modes_work;
 };
 
 /*
@@ -252,7 +254,7 @@ static enum hrtimer_restart dcp_hdmi_pulse_timer(struct hrtimer *timer)
  */
 bool dcp_hdmi_hpd_edge(struct apple_dcp *dcp)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 	enum dcp_hdmi_pulse_action action;
 	bool cancel_timer = false;
 	unsigned long flags;
@@ -311,7 +313,7 @@ bool dcp_hdmi_hpd_edge(struct apple_dcp *dcp)
 
 void dcp_hdmi_powered_on(struct apple_dcp *dcp)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 
 	if (!hdmi)
 		return;
@@ -322,12 +324,22 @@ void dcp_hdmi_powered_on(struct apple_dcp *dcp)
 /* From the threaded HPD handler: HPD fell, or rose and held (@debounced). */
 void dcp_hdmi_hpd_observed(struct apple_dcp *dcp, bool high, bool debounced)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 
 	if (!hdmi || (high && !debounced))
 		return;
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
 		dcp_hdmi_blink_hpd(&hdmi->blink, high, jiffies);
+		if (!high) {
+			bool cancelled = cancel_delayed_work(&hdmi->zero_modes_work);
+
+			dcp_hdmi_zero_modes_cancel(&hdmi->zero_modes, cancelled);
+		} else if (!hdmi->zero_modes.probing) {
+			hdmi->zero_modes.auto_probes = 0;
+			hdmi->zero_modes.forced_probes = 0;
+			hdmi->zero_modes.restore_retries = 0;
+		}
+	}
 }
 
 /*
@@ -403,7 +415,7 @@ static void dcp_hdmi_unplug_work(struct work_struct *work)
  */
 bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 	struct dcp_hdmi_attachment cur;
 	bool held, again;
 
@@ -435,7 +447,7 @@ bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp)
  */
 bool dcp_hdmi_replugged(struct apple_dcp *dcp)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 	struct dcp_hdmi_attachment cur;
 	bool held;
 
@@ -461,7 +473,7 @@ bool dcp_hdmi_replugged(struct apple_dcp *dcp)
  */
 void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 	bool held;
 
 	/* The unplug held for a powered-off HDMI output (dcpep_cb_hotplug()) ends too. */
@@ -470,17 +482,306 @@ void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why)
 		return;
 
 	guard(mutex)(&hdmi->unplug_lock);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+		bool cancelled = cancel_delayed_work(&hdmi->zero_modes_work);
+
 		held = dcp_hdmi_blink_drop(&hdmi->blink);
+		dcp_hdmi_zero_modes_cancel(&hdmi->zero_modes, cancelled);
+	}
 	cancel_delayed_work(&hdmi->unplug_work);
 	if (held)
 		dev_info(dcp->dev, "HDMI: held unplug dropped, %s\n", why);
 }
 
+/*
+ * Drop any power-up blink hold without cancelling zero-mode recovery. Called
+ * from dcp_fabric_hdmi_reprobe() under dcp_typec_fabric_lock (matching
+ * dcp_hdmi_drop_hold()'s fabric_lock -> unplug_lock -> lock order) only once
+ * a re-probe is about to disturb the link.
+ */
+void dcp_hdmi_drop_blink(struct apple_dcp *dcp)
+{
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
+
+	if (!hdmi)
+		return;
+
+	guard(mutex)(&hdmi->unplug_lock);
+	scoped_guard(spinlock_irqsave, &hdmi->lock)
+		dcp_hdmi_blink_drop(&hdmi->blink);
+	cancel_delayed_work(&hdmi->unplug_work);
+}
+
+static bool dcp_hdmi_zero_modes_supported(struct apple_dcp *dcp)
+{
+	if (dcp->external || dcp_is_retained_external(dcp) || iomfb_is_m4(dcp))
+		return false;
+
+	switch (dcp->fw_compat) {
+	case DCP_FIRMWARE_V_13_5:
+	case DCP_FIRMWARE_V_14_7_TEMPLATE:
+	case DCP_FIRMWARE_V_26_6_DESKTOP:
+	case DCP_FIRMWARE_V_27_0:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool dcp_hdmi_zero_modes_blocked(struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
+	       READ_ONCE(dcp->active_typec_route) ||
+	       READ_ONCE(dcp->hdmi_yielded);
+}
+
+static void dcp_hdmi_zero_modes_work(struct work_struct *work)
+{
+	struct dcp_hdmi *hdmi = container_of(to_delayed_work(work),
+					     struct dcp_hdmi, zero_modes_work);
+	struct apple_dcp *dcp = hdmi->dcp;
+	unsigned int delay_ms = 0;
+	u64 gen = 0;
+	u32 attempt = 0;
+	bool run, is_auto = false, is_restore = false;
+	bool link_down = false, again = false, recovered = false;
+	int ret;
+
+	scoped_guard(spinlock_irqsave, &hdmi->lock)
+		run = dcp_hdmi_zero_modes_probe_start(&hdmi->zero_modes,
+						      hdmi->enabled, &gen,
+						      &attempt, &is_auto,
+						      &is_restore);
+	if (!run)
+		return;
+
+	if (READ_ONCE(dcp->nr_modes)) {
+		ret = -EALREADY;
+		goto done;
+	}
+	if (dcp_hdmi_zero_modes_blocked(dcp)) {
+		ret = -ENODEV;
+		goto done;
+	}
+
+	if (is_restore)
+		dev_info(dcp->dev,
+			 "HDMI: restoring link on sink with 0 valid modes (retry %u/%u)\n",
+			 attempt, DCP_HDMI_ZERO_MODES_RESTORE_RETRIES);
+	else if (is_auto)
+		dev_info(dcp->dev,
+			 "HDMI: re-probing sink with 0 valid modes (probe %u/%u)\n",
+			 attempt, DCP_HDMI_ZERO_MODES_PROBES);
+	else
+		dev_info(dcp->dev,
+			 "HDMI: re-probing sink with 0 valid modes (forced detect)\n");
+
+	ret = dcp_fabric_hdmi_reprobe(dcp, &link_down);
+	if (is_restore && ret)
+		link_down = true;
+	if (ret && ret != -EALREADY && ret != -ENOLINK && ret != -ENODEV)
+		dev_dbg(dcp->dev, "HDMI: zero-modes re-probe returned %d\n", ret);
+
+done:
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+		if (hdmi->zero_modes.generation == gen &&
+		    (ret == -EALREADY || ret == -ENOLINK || ret == -ENODEV)) {
+			recovered = dcp_hdmi_zero_modes_cancel(&hdmi->zero_modes,
+							       true) &&
+				    ret == -EALREADY;
+		} else {
+			again = dcp_hdmi_zero_modes_probe_end(&hdmi->zero_modes,
+							      hdmi->enabled,
+							      jiffies,
+							      link_down,
+							      &delay_ms);
+			if (again)
+				mod_delayed_work(system_freezable_wq,
+						 &hdmi->zero_modes_work,
+						 msecs_to_jiffies(delay_ms));
+		}
+	}
+	if (recovered) {
+		struct apple_connector *con = READ_ONCE(dcp->connector);
+
+		dev_info(dcp->dev, "HDMI: recovered valid modes (%u modes)\n",
+			 READ_ONCE(dcp->nr_modes));
+		if (con && con == dcp->fixed_connector &&
+		    !READ_ONCE(dcp->active_typec_route))
+			dcp_queue_hotplug(con);
+	}
+	if (again)
+		dev_dbg(dcp->dev,
+			"HDMI: next zero-modes re-probe armed in %u ms\n",
+			delay_ms);
+}
+
+/*
+ * From dcp_hotplug(), for the fixed HDMI connector. Arms bounded re-probing if
+ * DCP reported the sink connected with zero valid modes while HPD stays high,
+ * and clears recovery state once valid modes arrive or HPD drops.
+ *
+ * Lifetime: dcp_comp_unbind() drains connector->hotplug_wq and disables
+ * dcp_hdmi before devm runs dcp_hdmi_release(), so READ_ONCE(dcp->hdmi) stays
+ * valid across hotplug, modes_replace, and connector detect callbacks.
+ */
+void dcp_hdmi_hotplug(struct apple_dcp *dcp, bool connected)
+{
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
+	unsigned int delay_ms = 0;
+	bool arm = false;
+
+	if (!hdmi || !dcp_hdmi_zero_modes_supported(dcp) ||
+	    READ_ONCE(dcp->active_typec_route))
+		return;
+
+	if (!connected) {
+		/*
+		 * Only clear when HPD actually dropped: a disconnect emitted
+		 * during our own DPTX re-probe keeps its bounded retry count
+		 * intact while HPD stays high.
+		 */
+		if (dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd) == 0) {
+			scoped_guard(spinlock_irqsave, &hdmi->lock) {
+				bool cancelled = cancel_delayed_work(&hdmi->zero_modes_work);
+
+				dcp_hdmi_zero_modes_cancel(&hdmi->zero_modes,
+							   cancelled);
+			}
+		}
+		return;
+	}
+
+	if (READ_ONCE(dcp->nr_modes)) {
+		scoped_guard(spinlock_irqsave, &hdmi->lock) {
+			bool cancelled = cancel_delayed_work(&hdmi->zero_modes_work);
+
+			dcp_hdmi_zero_modes_cancel(&hdmi->zero_modes, cancelled);
+		}
+		return;
+	}
+
+	if (dcp_hdmi_zero_modes_blocked(dcp))
+		return;
+	if (!dcp->hdmi_hpd || gpiod_get_value_cansleep(dcp->hdmi_hpd) <= 0)
+		return;
+
+	/*
+	 * Recheck nr_modes and state flags under hdmi->lock so a concurrent
+	 * dcp_modes_replace() -> dcp_hdmi_modes_ready() is totally ordered
+	 * with arming.
+	 */
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+		if (!READ_ONCE(dcp->nr_modes) &&
+		    !dcp_hdmi_zero_modes_blocked(dcp))
+			arm = dcp_hdmi_zero_modes_arm(&hdmi->zero_modes,
+						      hdmi->enabled, jiffies,
+						      &delay_ms);
+		if (arm)
+			mod_delayed_work(system_freezable_wq,
+					 &hdmi->zero_modes_work,
+					 msecs_to_jiffies(delay_ms));
+	}
+	if (arm)
+		dev_info(dcp->dev,
+			 "HDMI: connected with 0 valid modes while HPD high, re-probing in %u ms\n",
+			 delay_ms);
+}
+
+/*
+ * From dcp_modes_replace(), when a mode catalog is published on the fixed HDMI
+ * connector.
+ * - @nr_modes > 0: cancels pending zero-modes re-probes and returns true if
+ *   this catalog recovered a wedged fixed HDMI sink so the caller queues a
+ *   hotplug update even when connector->connected stayed true.
+ * - @nr_modes == 0: returns true if an already-connected supported fixed HDMI
+ *   sink has not yet armed recovery (for example, after a DPMS-off standby
+ *   blink held connector->connected true and returned with 0 valid modes), so
+ *   dcp_hotplug() runs dcp_hdmi_hotplug() and arms bounded recovery.
+ */
+bool dcp_hdmi_modes_ready(struct apple_dcp *dcp, unsigned int nr_modes)
+{
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
+	struct apple_connector *con;
+	bool recovered;
+
+	if (!hdmi || !dcp_hdmi_zero_modes_supported(dcp) ||
+	    READ_ONCE(dcp->active_typec_route))
+		return false;
+
+	con = READ_ONCE(dcp->connector);
+	if (!con || con != dcp->fixed_connector)
+		return false;
+
+	if (!nr_modes) {
+		bool need_arm;
+
+		if (!READ_ONCE(con->connected) ||
+		    dcp_hdmi_zero_modes_blocked(dcp))
+			return false;
+		scoped_guard(spinlock_irqsave, &hdmi->lock)
+			need_arm = hdmi->enabled && !hdmi->zero_modes.wedged;
+		return need_arm;
+	}
+
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+		bool cancelled = cancel_delayed_work(&hdmi->zero_modes_work);
+
+		recovered = dcp_hdmi_zero_modes_cancel(&hdmi->zero_modes,
+						       cancelled);
+	}
+	if (recovered)
+		dev_info(dcp->dev, "HDMI: recovered valid modes (%u modes)\n",
+			 nr_modes);
+	return recovered;
+}
+
+/*
+ * Called from forced DRM connector detection: if a fixed HDMI sink is wedged
+ * with 0 valid modes while HPD stays high (including if a previous probe's
+ * reconnect failed and left the connector disconnected while wedged), queue an
+ * asynchronous rate-limited recovery re-probe without blocking under DRM
+ * modeset locks.
+ */
+void dcp_hdmi_probe_zero_modes(struct apple_connector *connector,
+			       bool connected)
+{
+	struct platform_device *pdev = READ_ONCE(connector->dcp);
+	struct apple_dcp *dcp;
+	struct dcp_hdmi *hdmi;
+	bool queue = false;
+
+	if (!pdev)
+		return;
+	dcp = platform_get_drvdata(pdev);
+	if (!dcp || !dcp_hdmi_zero_modes_supported(dcp) ||
+	    connector != dcp->fixed_connector)
+		return;
+	hdmi = READ_ONCE(dcp->hdmi);
+	if (!hdmi)
+		return;
+	if (dcp_hdmi_zero_modes_blocked(dcp) || READ_ONCE(dcp->nr_modes))
+		return;
+
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
+		if (!READ_ONCE(dcp->nr_modes) &&
+		    (connected || hdmi->zero_modes.wedged))
+			queue = dcp_hdmi_zero_modes_probe(&hdmi->zero_modes,
+							  hdmi->enabled,
+							  jiffies);
+		if (queue)
+			mod_delayed_work(system_freezable_wq,
+					 &hdmi->zero_modes_work, 0);
+	}
+	if (queue)
+		dev_info(dcp->dev,
+			 "HDMI: forced detect on sink with 0 valid modes, probing recovery\n");
+}
+
 /* From DPTX DidChangeLinkConfiguration, with the rate that is now set. */
 void dcp_hdmi_link_configured(struct apple_dcp *dcp, u32 link_rate)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 	unsigned long until;
 
 	if (!hdmi || READ_ONCE(hdmi->unsupported))
@@ -506,13 +807,14 @@ void dcp_hdmi_link_configured(struct apple_dcp *dcp, u32 link_rate)
 
 void dcp_hdmi_enable(struct apple_dcp *dcp)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 
 	if (!hdmi)
 		return;
 
 	enable_delayed_work(&hdmi->work);
 	enable_delayed_work(&hdmi->unplug_work);
+	enable_delayed_work(&hdmi->zero_modes_work);
 	scoped_guard(spinlock_irqsave, &hdmi->lock) {
 		hdmi->falling_ns = 0;
 		hdmi->claimed_ns = 0;
@@ -525,7 +827,7 @@ void dcp_hdmi_enable(struct apple_dcp *dcp)
 /* Returns with no request in flight; later edges queue nothing. */
 void dcp_hdmi_disable(struct apple_dcp *dcp)
 {
-	struct dcp_hdmi *hdmi = dcp->hdmi;
+	struct dcp_hdmi *hdmi = READ_ONCE(dcp->hdmi);
 	bool wait_irq = false;
 
 	if (!hdmi)
@@ -547,8 +849,11 @@ void dcp_hdmi_disable(struct apple_dcp *dcp)
 	disable_delayed_work_sync(&hdmi->work);
 	/* An unplug still held stays unreported: the connector keeps its state. */
 	disable_delayed_work_sync(&hdmi->unplug_work);
-	scoped_guard(spinlock_irqsave, &hdmi->lock)
+	disable_delayed_work_sync(&hdmi->zero_modes_work);
+	scoped_guard(spinlock_irqsave, &hdmi->lock) {
 		dcp_hdmi_blink_reset(&hdmi->blink);
+		dcp_hdmi_zero_modes_reset(&hdmi->zero_modes);
+	}
 }
 
 static void dcp_hdmi_release(void *data)
@@ -556,7 +861,7 @@ static void dcp_hdmi_release(void *data)
 	struct dcp_hdmi *hdmi = data;
 
 	/* The HPD IRQ was requested later, so it is already freed. */
-	hdmi->dcp->hdmi = NULL;
+	WRITE_ONCE(hdmi->dcp->hdmi, NULL);
 	scoped_guard(spinlock_irqsave, &hdmi->lock) {
 		hdmi->enabled = false;
 		hdmi->falling_ns = 0;
@@ -566,6 +871,7 @@ static void dcp_hdmi_release(void *data)
 	hrtimer_cancel(&hdmi->pulse_timer);
 	disable_delayed_work_sync(&hdmi->work);
 	disable_delayed_work_sync(&hdmi->unplug_work);
+	disable_delayed_work_sync(&hdmi->zero_modes_work);
 }
 
 /*
@@ -594,15 +900,17 @@ int dcp_hdmi_init(struct apple_dcp *dcp)
 	INIT_DELAYED_WORK(&hdmi->work, dcp_hdmi_work);
 	mutex_init(&hdmi->unplug_lock);
 	INIT_DELAYED_WORK(&hdmi->unplug_work, dcp_hdmi_unplug_work);
+	INIT_DELAYED_WORK(&hdmi->zero_modes_work, dcp_hdmi_zero_modes_work);
 	/* Balanced by dcp_hdmi_enable() once the DPTX endpoint may be used. */
 	disable_delayed_work(&hdmi->work);
 	disable_delayed_work(&hdmi->unplug_work);
+	disable_delayed_work(&hdmi->zero_modes_work);
 
 	ret = devm_add_action_or_reset(dcp->dev, dcp_hdmi_release, hdmi);
 	if (ret)
 		return ret;
 
-	dcp->hdmi = hdmi;
+	WRITE_ONCE(dcp->hdmi, hdmi);
 	if (!hdmi->timed_edges)
 		dev_info(dcp->dev, "HDMI: HPD GPIO can sleep, converter requests are polled only\n");
 	return 0;

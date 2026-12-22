@@ -3648,8 +3648,15 @@ static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 		dcp->swap_watchdog_retrains = 0;
 		action |= DCP_HOTPLUG_NOTIFY;
 	}
-	/* The connector stayed connected through the held unplug. */
-	if (hdmi_replug)
+	/*
+	 * The connector stayed connected through a held unplug, or a powered-off
+	 * fixed HDMI sink came back with zero valid modes and needs recovery.
+	 */
+	if (hdmi_replug ||
+	    (*connected && READ_ONCE(dcp->hdmi_crtc_off) &&
+	     connector && connector == dcp->fixed_connector &&
+	     !READ_ONCE(dcp->active_typec_route) &&
+	     !READ_ONCE(dcp->nr_modes)))
 		action |= DCP_HOTPLUG_NOTIFY;
 	dcp_handle_hotplug_actions(dcp, action);
 	/* Fresh modes and positive firmware HPD, not lane-count negotiation,

@@ -1064,6 +1064,7 @@ static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_conne
 { (void)c;assert(d->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP); }
 '''+firmware_lineage(root)+internal_inline(root,'dcp_fw_is_14_7')+internal_inline(root,'dcp_fw_vrr_live')+r'''/* Off T6030 machines the direct crossbar output is not clocked separately. */
 static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,bool up) { (void)d;(void)up;return 0; }
+static bool __attribute__((unused)) dcp_hdmi_modes_ready(struct apple_dcp *d,unsigned int n) { (void)d;(void)n;return false; }
 '''
     transport = '\n'.join(block(av,marker) for marker in [
         'static void dcpavserv_notify_edid(', 'static bool dcpavserv_hdr_class(',

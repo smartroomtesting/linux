@@ -2788,3 +2788,988 @@ int main(void)
     checker = block(desktop, 'static bool iomfb_check_callback_exact_v26_6_desktop(')
     alias = '\n#define iomfb_check_callback_v26_6_desktop iomfb_check_callback_exact_v26_6_desktop\n'
     return prefix + checker + alias + source[start:end] + suffix
+
+
+def hdmi_zero_modes(root):
+    """Fixed HDMI 0-mode hotplug recovery, bounded backoff, cancel, and reprobe."""
+    apple = root / 'drivers/gpu/drm/apple'
+    hdmi_h = (apple / 'dcp-hdmi.h').read_text()
+    hdmi_c = (apple / 'dcp-hdmi.c').read_text()
+    fabric_c = (apple / 'dcp-fabric.c').read_text()
+    template_c = (apple / 'iomfb_template.c').read_text()
+    state_h = (apple / 'iomfb-state.h').read_text()
+
+    header_start = hdmi_h.index('#define DCP_HDMI_HOLD_MS')
+    header_end = hdmi_h.index('int dcp_hdmi_init(struct apple_dcp *dcp);')
+    header_body = hdmi_h[header_start:header_end]
+
+    state_body = '\n'.join(
+        line for line in state_h.splitlines()
+        if not line.startswith('#include')
+    )
+    # Extract exact held-unplug and zero-mode replug branches from iomfb_template.c
+    hold_start = template_c.index('\tif (!(*connected) && READ_ONCE(dcp->hdmi_crtc_off)) {')
+    hold_end_marker = '\t\tcancel_delayed_work(&dcp->hdmi_off_unplug_wq);\n'
+    hold_branch = template_c[hold_start:template_c.index(hold_end_marker, hold_start) + len(hold_end_marker)]
+    notify_start = template_c.index('\t/*\n\t * The connector stayed connected through a held unplug')
+    notify_end_marker = '\t\taction |= DCP_HOTPLUG_NOTIFY;\n'
+    notify_branch = template_c[notify_start:template_c.index(notify_end_marker, notify_start) + len(notify_end_marker)]
+
+    hdmi_struct = block(hdmi_c, 'struct dcp_hdmi {') + ';\n'
+    hdmi_funcs = '\n'.join([
+        block(hdmi_c, 'void dcp_hdmi_hpd_observed('),
+        block(hdmi_c, 'void dcp_hdmi_drop_hold('),
+        block(hdmi_c, 'void dcp_hdmi_drop_blink('),
+        block(hdmi_c, 'static bool dcp_hdmi_zero_modes_supported('),
+        block(hdmi_c, 'static bool dcp_hdmi_zero_modes_blocked('),
+        block(hdmi_c, 'static void dcp_hdmi_zero_modes_work('),
+        block(hdmi_c, 'void dcp_hdmi_hotplug('),
+        block(hdmi_c, 'bool dcp_hdmi_modes_ready('),
+        block(hdmi_c, 'void dcp_hdmi_probe_zero_modes('),
+        block(hdmi_c, 'void dcp_hdmi_enable('),
+        block(hdmi_c, 'void dcp_hdmi_disable('),
+        block(hdmi_c, 'static void dcp_hdmi_release('),
+    ])
+    reprobe_func = '\n\n'.join([
+        block(fabric_c, 'static int dcp_fabric_hdmi_pulse_desktop('),
+        block(fabric_c, 'static int dcp_fabric_hdmi_reconnect_locked('),
+        block(fabric_c, 'int dcp_fabric_hdmi_reprobe('),
+    ])
+
+    prefix = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef struct { int val; } atomic_t;
+
+enum mock_lock_id {
+    LOCK_NONE = 0,
+    LOCK_FABRIC = 1,
+    LOCK_UNPLUG = 2,
+    LOCK_HPD = 3,
+    LOCK_HDMI_OFF = 4,
+    LOCK_HDMI_SPIN = 5,
+    LOCK_MODE_STATE = 6,
+};
+
+typedef struct { enum mock_lock_id id; bool held; } spinlock_t;
+struct mutex { enum mock_lock_id id; bool held; };
+struct hrtimer { bool cancelled; };
+struct work_struct { int unused; };
+struct delayed_work {
+    struct work_struct work;
+    bool pending;
+    bool disabled;
+    bool running;
+    unsigned long due;
+};
+
+#define BIT(n) (1U << (n))
+#define NSEC_PER_MSEC 1000000ULL
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define system_freezable_wq NULL
+#define system_dfl_wq NULL
+#define DCP_HDMI_OFF_UNPLUG_MS 3000
+#define dev_info(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+#define dev_warn(...) ((void)0)
+
+#define DCP_HDMI_HPD_DEBOUNCE_MS 500
+#define DCP_FIRMWARE_UNKNOWN 0
+#define DCP_FIRMWARE_V_12_3 1
+#define DCP_FIRMWARE_V_13_5 2
+#define DCP_FIRMWARE_V_14_7 3
+#define DCP_FIRMWARE_V_14_7_TEMPLATE 4
+#define DCP_FIRMWARE_H17P 5
+#define DCP_FIRMWARE_V_26_6 6
+#define DCP_FIRMWARE_M4 7
+#define DCP_FIRMWARE_V_26_6_DESKTOP 8
+#define DCP_FIRMWARE_V_27_0 9
+
+static struct mutex dcp_typec_fabric_lock = { .id = LOCK_FABRIC };
+static unsigned int lock_mask;
+
+static void *mock_lock_acquire(void *p)
+{
+    struct mutex *m = p;
+
+    assert(m->id != LOCK_NONE && !m->held);
+    /*
+     * Enforce global order:
+     *   fabric -> unplug_lock -> hdmi->lock
+     *   fabric -> hpd_mutex
+     *   fabric -> hdmi_off_lock (leaf mutex, never nested under unplug/hpd/spin)
+     */
+    if (m->id == LOCK_FABRIC)
+        assert(!(lock_mask & ((1u << LOCK_UNPLUG) | (1u << LOCK_HPD) |
+                              (1u << LOCK_HDMI_OFF) | (1u << LOCK_HDMI_SPIN))));
+    else if (m->id == LOCK_UNPLUG)
+        assert(!(lock_mask & ((1u << LOCK_HPD) | (1u << LOCK_HDMI_OFF) |
+                              (1u << LOCK_HDMI_SPIN))));
+    else if (m->id == LOCK_HPD)
+        assert(!(lock_mask & ((1u << LOCK_UNPLUG) | (1u << LOCK_HDMI_OFF) |
+                              (1u << LOCK_HDMI_SPIN))));
+    else if (m->id == LOCK_HDMI_OFF)
+        assert(!(lock_mask & ((1u << LOCK_UNPLUG) | (1u << LOCK_HPD) |
+                              (1u << LOCK_HDMI_SPIN))));
+    m->held = true;
+    lock_mask |= (1u << m->id);
+    return m;
+}
+
+static void mock_lock_release(void **pp)
+{
+    struct mutex *m = *pp;
+
+    if (!m)
+        return;
+    assert(m->held);
+    m->held = false;
+    lock_mask &= ~(1u << m->id);
+}
+
+static void spin_lock_irqsave_fn(spinlock_t *l)
+{
+    mock_lock_acquire(l);
+}
+static void spin_unlock_irqrestore_fn(spinlock_t *l)
+{
+    void *p = l;
+    mock_lock_release(&p);
+}
+#define spin_lock_irqsave(l, f) do { (void)(f); spin_lock_irqsave_fn(l); } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(f); spin_unlock_irqrestore_fn(l); } while (0)
+
+#define MOCK_CAT2(a, b) a##b
+#define MOCK_CAT(a, b) MOCK_CAT2(a, b)
+#define guard(kind) void *MOCK_CAT(_guard_, __LINE__) __attribute__((cleanup(mock_lock_release))) = mock_lock_acquire
+#define scoped_guard(kind, lock, ...) \
+    for (void *_sg __attribute__((cleanup(mock_lock_release))) = mock_lock_acquire(lock), *_once = (void *)1; \
+         _once; _once = NULL)
+''' + state_body + r'''
+
+struct apple_dcp;
+struct apple_connector;
+struct dcp_hdmi;
+
+struct platform_device {
+    struct apple_dcp *data;
+};
+struct apple_connector {
+    struct platform_device *dcp;
+    bool connected;
+};
+struct apple_dcp_afkep {
+    bool compact;
+};
+struct apple_epic_service {
+    struct apple_dcp_afkep *ep;
+};
+struct dptx_port {
+    bool enabled;
+    bool connected;
+    struct apple_epic_service *service;
+};
+struct apple_dcp {
+    void *dev;
+    int fw_compat;
+    bool external;
+    bool retained_external;
+    bool is_m4;
+    bool rtkit_adopted;
+    bool crashed;
+    bool quiescing;
+    bool hdmi_yielded;
+    bool hdmi_crtc_off;
+    bool t6041_ext_idle;
+    void *active_typec_route;
+    void *hdmi_hpd;
+    int hdmi_hpd_irq;
+    unsigned int nr_modes;
+    struct apple_connector *connector;
+    struct apple_connector *fixed_connector;
+    struct dcp_hdmi *hdmi;
+    struct dptx_port dptxport[2];
+    struct mutex hpd_mutex;
+    struct mutex hdmi_off_lock;
+    struct delayed_work hdmi_off_unplug_wq;
+    struct work_struct vblank_wq;
+    struct dcp_mode_state mode_state;
+};
+
+static unsigned long jiffies = 10000;
+static int hpd_level = 1;
+static int pmp_asserts, pmp_idles, ext_wakes, ext_kicks, fixed_selects;
+static int dptx_disconnects, dptx_connects, set_hpd_lows, set_hpd_highs;
+static int disconnect_events, hotplug_queues, off_hold_ends, sync_irqs;
+static int desktop_unplugged_calls;
+static int disconnect_ret, connect_ret, select_ret, set_hpd_low_ret, set_hpd_high_ret;
+static int connect_fail_remaining, connect_fail_ret;
+static int set_hpd_high_fail_remaining, set_hpd_high_fail_ret;
+static int pmp_ret, wake_ret;
+static bool drop_hpd_during_sleep;
+static bool set_modes_during_sleep;
+static bool set_crtc_off_during_sleep;
+static bool set_modes_on_connect;
+static unsigned int modes_on_connect_count;
+static int modes_on_connect_attempt;
+static int connect_attempt;
+static int (*hpd_read_hook)(struct apple_dcp *dcp);
+
+static struct apple_dcp *platform_get_drvdata(struct platform_device *pdev)
+{
+    return pdev ? pdev->data : NULL;
+}
+
+static bool dcp_is_retained_external(struct apple_dcp *dcp)
+{
+    return dcp->retained_external;
+}
+
+static bool iomfb_is_m4(struct apple_dcp *dcp)
+{
+    return dcp->is_m4;
+}
+
+static bool dptx_service_available(struct dptx_port *p)
+{
+    return p->enabled && p->service;
+}
+
+static int gpiod_get_value_cansleep(void *gpio)
+{
+    (void)gpio;
+    assert(!(lock_mask & (1u << LOCK_HDMI_SPIN)));
+    if (hpd_read_hook)
+        return hpd_read_hook(NULL);
+    return hpd_level;
+}
+
+static int dcp_hdmi_hpd_value(struct apple_dcp *dcp)
+{
+    assert(!(lock_mask & (1u << LOCK_HDMI_SPIN)));
+    if (hpd_read_hook)
+        return hpd_read_hook(dcp);
+    return hpd_level;
+}
+
+static void hrtimer_cancel(struct hrtimer *t) { t->cancelled = true; }
+static void synchronize_irq(int irq) { (void)irq; sync_irqs++; }
+static void dcp_hdmi_off_hold_end(struct apple_dcp *dcp)
+{
+    if (!dcp)
+        return;
+    scoped_guard(mutex, &dcp->hdmi_off_lock)
+        dcp->hdmi_crtc_off = false;
+    dcp->hdmi_off_unplug_wq.pending = false;
+    off_hold_ends++;
+}
+
+static bool queue_delayed_work(void *wq, struct delayed_work *dw, unsigned long delay)
+{
+    (void)wq;
+    if (dw->disabled || dw->pending)
+        return false;
+    dw->pending = true;
+    dw->due = jiffies + delay;
+    return true;
+}
+
+static void schedule_work(struct work_struct *w)
+{
+    (void)w;
+}
+
+static void dcp_queue_hotplug(struct apple_connector *con)
+{
+    (void)con;
+    hotplug_queues++;
+}
+
+static void disconnected_hpd_event(struct apple_connector *con)
+{
+    disconnect_events++;
+    if (con)
+        con->connected = false;
+}
+
+static void dcp_fabric_hdmi_unplugged_locked(struct apple_dcp *dcp)
+{
+    (void)dcp;
+    assert(lock_mask & (1u << LOCK_FABRIC));
+    desktop_unplugged_calls++;
+}
+
+static int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why)
+{
+    (void)dcp; (void)why;
+    assert(!(lock_mask & (1u << LOCK_HDMI_SPIN)));
+    pmp_asserts++;
+    return pmp_ret;
+}
+
+static void dcp_fabric_pmp_idle(struct apple_dcp *dcp)
+{
+    (void)dcp;
+    pmp_idles++;
+}
+
+static int dcp_ext_idle_wake(struct apple_dcp *dcp)
+{
+    (void)dcp;
+    assert(!(lock_mask & (1u << LOCK_HDMI_SPIN)));
+    ext_wakes++;
+    return wake_ret;
+}
+
+static void dcp_ext_idle_kick(struct apple_dcp *dcp)
+{
+    (void)dcp;
+    ext_kicks++;
+}
+
+static int dcp_fixed_output_select(struct apple_dcp *dcp)
+{
+    (void)dcp;
+    assert(lock_mask & (1u << LOCK_FABRIC));
+    fixed_selects++;
+    return select_ret;
+}
+
+static int dptxport_set_hpd(struct apple_epic_service *s, bool high)
+{
+    (void)s;
+    assert(lock_mask & (1u << LOCK_HPD));
+    if (high) {
+        set_hpd_highs++;
+        if (set_hpd_high_fail_remaining > 0) {
+            set_hpd_high_fail_remaining--;
+            return set_hpd_high_fail_ret ? set_hpd_high_fail_ret : -EAGAIN;
+        }
+        return set_hpd_high_ret;
+    }
+    set_hpd_lows++;
+    return set_hpd_low_ret;
+}
+
+static struct apple_dcp *active_dcp;
+
+static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
+{
+    assert(!(lock_mask & ((1u << LOCK_HPD) | (1u << LOCK_HDMI_SPIN))));
+    dptx_disconnects++;
+    if (disconnect_ret)
+        return disconnect_ret;
+    dcp->dptxport[port].connected = false;
+    return 0;
+}
+
+static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
+{
+    assert(!(lock_mask & ((1u << LOCK_HPD) | (1u << LOCK_HDMI_SPIN))));
+    dptx_connects++;
+    connect_attempt++;
+    if (connect_fail_remaining > 0) {
+        connect_fail_remaining--;
+        return connect_fail_ret ? connect_fail_ret : -ETIMEDOUT;
+    }
+    if (connect_ret)
+        return connect_ret;
+    dcp->dptxport[port].connected = true;
+    if (set_modes_on_connect && connect_attempt >= modes_on_connect_attempt) {
+        dcp->nr_modes = modes_on_connect_count;
+        if (dcp->connector)
+            dcp->connector->connected = true;
+    }
+    return 0;
+}
+
+static void msleep(unsigned int ms)
+{
+    assert(!(lock_mask & (1u << LOCK_HDMI_SPIN)));
+    jiffies += ms;
+    if (drop_hpd_during_sleep) {
+        hpd_level = 0;
+        drop_hpd_during_sleep = false;
+    }
+    if (set_modes_during_sleep && active_dcp) {
+        active_dcp->nr_modes = 16;
+        set_modes_during_sleep = false;
+    }
+    if (set_crtc_off_during_sleep && active_dcp) {
+        active_dcp->hdmi_crtc_off = true;
+        set_crtc_off_during_sleep = false;
+    }
+}
+
+static bool mod_delayed_work(void *wq, struct delayed_work *dw, unsigned long delay)
+{
+    (void)wq;
+    if (dw->disabled)
+        return false;
+    dw->pending = true;
+    dw->due = jiffies + delay;
+    return true;
+}
+
+static bool cancel_delayed_work(struct delayed_work *dw)
+{
+    bool was = dw->pending;
+
+    dw->pending = false;
+    return was;
+}
+
+static void enable_delayed_work(struct delayed_work *dw)
+{
+    dw->disabled = false;
+}
+
+static void disable_delayed_work_sync(struct delayed_work *dw)
+{
+    assert(lock_mask == 0);
+    dw->disabled = true;
+    dw->pending = false;
+}
+
+int dcp_fabric_hdmi_reprobe(struct apple_dcp *dcp, bool *link_down);
+void dcp_hdmi_drop_blink(struct apple_dcp *dcp);
+'''
+
+    suffix = r'''
+static struct apple_dcp_afkep g_ep;
+static struct apple_epic_service g_svc;
+static struct apple_connector g_con;
+static struct platform_device g_pdev;
+static struct apple_dcp g_dcp;
+static struct dcp_hdmi g_hdmi;
+static int g_hpd_gpio;
+
+static void reset_env(int fw_compat)
+{
+    assert(lock_mask == 0);
+    memset(&g_ep, 0, sizeof(g_ep));
+    memset(&g_svc, 0, sizeof(g_svc));
+    memset(&g_con, 0, sizeof(g_con));
+    memset(&g_pdev, 0, sizeof(g_pdev));
+    memset(&g_dcp, 0, sizeof(g_dcp));
+    memset(&g_hdmi, 0, sizeof(g_hdmi));
+
+    g_svc.ep = &g_ep;
+    g_pdev.data = &g_dcp;
+    g_con.dcp = &g_pdev;
+    g_con.connected = true;
+
+    g_dcp.dev = &g_pdev;
+    g_dcp.fw_compat = fw_compat;
+    g_dcp.hdmi_hpd = &g_hpd_gpio;
+    g_dcp.connector = &g_con;
+    g_dcp.fixed_connector = &g_con;
+    g_dcp.hdmi = &g_hdmi;
+    g_dcp.dptxport[0].enabled = true;
+    g_dcp.dptxport[0].connected = true;
+    g_dcp.dptxport[0].service = &g_svc;
+    g_dcp.hpd_mutex.id = LOCK_HPD;
+    g_dcp.hdmi_off_lock.id = LOCK_HDMI_OFF;
+    g_dcp.mode_state.lock.id = LOCK_MODE_STATE;
+
+    g_hdmi.dcp = &g_dcp;
+    g_hdmi.lock.id = LOCK_HDMI_SPIN;
+    g_hdmi.unplug_lock.id = LOCK_UNPLUG;
+    g_hdmi.work.disabled = true;
+    g_hdmi.unplug_work.disabled = true;
+    g_hdmi.zero_modes_work.disabled = true;
+    dcp_hdmi_enable(&g_dcp);
+
+    active_dcp = &g_dcp;
+    jiffies = 10000;
+    hpd_level = 1;
+    pmp_asserts = pmp_idles = ext_wakes = ext_kicks = fixed_selects = 0;
+    dptx_disconnects = dptx_connects = set_hpd_lows = set_hpd_highs = 0;
+    disconnect_events = hotplug_queues = off_hold_ends = sync_irqs = 0;
+    desktop_unplugged_calls = 0;
+    disconnect_ret = connect_ret = select_ret = set_hpd_low_ret = set_hpd_high_ret = 0;
+    connect_fail_remaining = connect_fail_ret = 0;
+    set_hpd_high_fail_remaining = set_hpd_high_fail_ret = 0;
+    pmp_ret = wake_ret = 0;
+    drop_hpd_during_sleep = set_modes_during_sleep = false;
+    set_crtc_off_during_sleep = set_modes_on_connect = false;
+    modes_on_connect_count = 0;
+    modes_on_connect_attempt = 0;
+    connect_attempt = 0;
+    hpd_read_hook = NULL;
+}
+
+static bool run_due_work(void)
+{
+    if (!g_hdmi.zero_modes_work.pending || g_hdmi.zero_modes_work.disabled)
+        return false;
+    jiffies = g_hdmi.zero_modes_work.due;
+    g_hdmi.zero_modes_work.pending = false;
+    dcp_hdmi_zero_modes_work(&g_hdmi.zero_modes_work.work);
+    assert(lock_mask == 0);
+    return true;
+}
+
+/* Exercises verbatim iomfb_template.c held-unplug and zero-mode notify branches + dcp_mode_hotplug(). */
+static void sim_cb_hotplug(struct apple_dcp *dcp, u64 conn_val)
+{
+    u64 *connected = &conn_val;
+    struct apple_connector *connector = dcp->connector;
+    bool hdmi_replug = false;
+    unsigned int action;
+
+''' + hold_branch + r'''
+    action = dcp_mode_hotplug(&dcp->mode_state, !!(*connected),
+                              connector ? &connector->connected : NULL);
+''' + notify_branch + r'''
+    if (action & DCP_HOTPLUG_NOTIFY)
+        dcp_hdmi_hotplug(dcp, !!(*connected));
+}
+
+/* Models dcp_modes_replace() publishing @nr_modes and running dcp_hotplug() when ready. */
+static void sim_modes_replace(struct apple_dcp *dcp, unsigned int nr_modes)
+{
+    WRITE_ONCE(dcp->nr_modes, nr_modes);
+    if (dcp_hdmi_modes_ready(dcp, nr_modes))
+        dcp_hdmi_hotplug(dcp, READ_ONCE(dcp->connector->connected));
+}
+
+static int hook_set_modes_during_hpd_read(struct apple_dcp *dcp)
+{
+    (void)dcp;
+    g_dcp.nr_modes = 12;
+    return 1;
+}
+
+int main(void)
+{
+    /* 1. Built-in 13.5 PS190 DP2HDMI: 0-mode hotplug recovers on probe #2. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    set_modes_on_connect = true;
+    modes_on_connect_attempt = 2;
+    modes_on_connect_count = 24;
+
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(g_hdmi.zero_modes_work.pending);
+    assert(g_hdmi.zero_modes_work.due == 12000);
+
+    /* Probe #1 at +2 s: disconnects & reconnects without set_hpd(0) on non-adopted 13.5. */
+    assert(run_due_work());
+    assert(set_hpd_lows == 0 && dptx_disconnects == 1 && dptx_connects == 1);
+    assert(pmp_asserts == 1 && fixed_selects == 1);
+    assert(g_dcp.dptxport[0].connected && g_dcp.nr_modes == 0);
+    /* Probe #2 scheduled +4 s after probe #1 completion (12000 + 200 + 4000). */
+    assert(g_hdmi.zero_modes_work.pending);
+    assert(g_hdmi.zero_modes_work.due == 16200);
+
+    /* Disconnect hotplug emitted during re-probe while HPD stays high preserves retries. */
+    dcp_hdmi_hotplug(&g_dcp, false);
+    assert(g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes.wedged);
+
+    /* Probe #2 delivers 24 valid modes; dcp_hdmi_modes_ready cancels and reports recovery. */
+    assert(run_due_work());
+    assert(dptx_disconnects == 2 && dptx_connects == 2 && g_dcp.nr_modes == 24);
+    assert(dcp_hdmi_modes_ready(&g_dcp, 24));
+    assert(!g_hdmi.zero_modes_work.pending && !g_hdmi.zero_modes.wedged);
+    assert(!dcp_hdmi_modes_ready(&g_dcp, 24));
+
+    /* 2. Auto retry cap (4 probes) + bounded forced-detect cap (4 probes, 2/4/8/16 s). */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    for (int i = 0; i < 4; i++)
+        assert(run_due_work());
+    assert(dptx_disconnects == 4 && dptx_connects == 4);
+    assert(!g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes.wedged);
+    /* Further 0-mode hotplugs after exhaustion do not storm. */
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(!g_hdmi.zero_modes_work.pending);
+    /* Repeated compositor GETCONNECTOR calls obey escalating cooldown and stop at cap. */
+    for (unsigned int f = 0; f < DCP_HDMI_ZERO_MODES_FORCED_PROBES; f++) {
+        unsigned long cd = DCP_HDMI_ZERO_MODES_COOLDOWN_MS << f;
+
+        jiffies += cd - 1;
+        dcp_hdmi_probe_zero_modes(&g_con, true);
+        assert(!g_hdmi.zero_modes_work.pending);
+        jiffies += 1;
+        dcp_hdmi_probe_zero_modes(&g_con, true);
+        assert(g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes_work.due == jiffies);
+        assert(run_due_work());
+        assert(!g_hdmi.zero_modes_work.pending);
+    }
+    assert(dptx_disconnects == 8 && dptx_connects == 8);
+    /* 5th forced detect is refused even 120 s later (no self-feeding compositor loop). */
+    jiffies += 120000;
+    dcp_hdmi_probe_zero_modes(&g_con, true);
+    assert(!g_hdmi.zero_modes_work.pending);
+    /* A real debounced HPD edge resets both budgets cleanly. */
+    dcp_hdmi_hpd_observed(&g_dcp, true, true);
+    assert(g_hdmi.zero_modes.auto_probes == 0 && g_hdmi.zero_modes.forced_probes == 0);
+    dcp_hdmi_probe_zero_modes(&g_con, true);
+    assert(g_hdmi.zero_modes_work.pending);
+
+    /* 3. Real cable unplug, Type-C handover, suspend, and remove cancel cleanly. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(g_hdmi.zero_modes_work.pending);
+    hpd_level = 0;
+    dcp_hdmi_hpd_observed(&g_dcp, false, false);
+    assert(!g_hdmi.zero_modes_work.pending && !g_hdmi.zero_modes.wedged);
+
+    /* Type-C borrowing pipeline via dcp_hdmi_drop_hold cancels pending work. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(g_hdmi.zero_modes_work.pending);
+    dcp_hdmi_drop_hold(&g_dcp, "Type-C takes pipeline");
+    assert(!g_hdmi.zero_modes_work.pending && !g_hdmi.zero_modes.wedged);
+    assert(off_hold_ends == 1);
+
+    /* Suspend (dcp_hdmi_disable) drains/disables work and ignores late hotplugs. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.hdmi_hpd_irq = 7;
+    g_hdmi.thread_woken = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(g_hdmi.zero_modes_work.pending);
+    dcp_hdmi_disable(&g_dcp);
+    assert(sync_irqs == 1);
+    assert(!g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes_work.disabled);
+    assert(!g_hdmi.zero_modes.wedged);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(!g_hdmi.zero_modes_work.pending);
+
+    /* Driver remove (dcp_hdmi_release) clears dcp->hdmi and disables work cleanly. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    dcp_hdmi_release(&g_hdmi);
+    assert(g_dcp.hdmi == NULL && g_hdmi.zero_modes_work.disabled);
+    /* Late calls after release are safe no-ops (ASan-checked). */
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(!dcp_hdmi_modes_ready(&g_dcp, 10));
+    dcp_hdmi_probe_zero_modes(&g_con, true);
+    dcp_hdmi_probe_zero_modes(&g_con, false);
+
+    /* 4. Unplug during settle sleep reports disconnect, clears hdmi_crtc_off, idles PMP. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.t6041_ext_idle = true;
+    g_dcp.hdmi_crtc_off = true;
+    drop_hpd_during_sleep = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(ext_wakes == 1 && dptx_disconnects == 1 && dptx_connects == 0);
+    assert(off_hold_ends == 1 && !g_dcp.hdmi_crtc_off);
+    assert(disconnect_events == 1 && !g_con.connected);
+    assert(pmp_idles == 1 && ext_kicks == 1);
+    assert(!g_hdmi.zero_modes_work.pending && !g_hdmi.zero_modes.wedged);
+
+    /* 5. Late modes arriving during 200 ms settle NEVER leave dptxport[0] disconnected. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    set_modes_during_sleep = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(dptx_disconnects == 1 && dptx_connects == 1);
+    assert(g_dcp.dptxport[0].connected);
+
+    /* 6. Modes arriving before worker runs: no blink drop, exact recovery notification. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_hdmi.blink.held = 1000;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    g_dcp.nr_modes = 10;
+    assert(run_due_work());
+    assert(dptx_disconnects == 0 && dptx_connects == 0);
+    assert(g_hdmi.blink.held == 1000);
+    assert(hotplug_queues == 1 && !g_hdmi.zero_modes.wedged);
+
+    /*
+     * 6b. Real DPMS-off standby blink path (iomfb_template.c + iomfb.c):
+     *     held cb_hotplug(0) keeps connector->connected true; replug with 0 modes
+     *     arms recovery in BOTH orderings (TimingElements before or after cb_hotplug(1)),
+     *     while a normal valid-modes DPMS-off blink never triggers recovery.
+     */
+    /* Order A: TimingElements(0) arrives before cb_hotplug(1). */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.nr_modes = 18;
+    g_dcp.mode_state.valid = true;
+    g_dcp.hdmi_crtc_off = true;
+    sim_cb_hotplug(&g_dcp, 0);
+    assert(g_con.connected && g_dcp.hdmi_off_unplug_wq.pending && !g_dcp.mode_state.valid);
+    set_modes_on_connect = true;
+    modes_on_connect_attempt = 2;
+    modes_on_connect_count = 18;
+    sim_modes_replace(&g_dcp, 0);
+    assert(g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes.wedged);
+    /* Subsequent cb_hotplug(1) cancels hdmi_off_unplug_wq and preserves armed probe. */
+    sim_cb_hotplug(&g_dcp, 1);
+    assert(!g_dcp.hdmi_off_unplug_wq.pending && g_hdmi.zero_modes_work.pending);
+    assert(run_due_work());
+    assert(dptx_disconnects == 1 && dptx_connects == 1 && g_hdmi.zero_modes_work.pending);
+    assert(run_due_work());
+    assert(dptx_disconnects == 2 && dptx_connects == 2 && g_dcp.nr_modes == 18);
+    assert(dcp_hdmi_modes_ready(&g_dcp, 18));
+    assert(!g_hdmi.zero_modes.wedged && !g_hdmi.zero_modes_work.pending);
+
+    /* Order B: cb_hotplug(1) arrives with nr_modes already 0 (no TimingElements first). */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.nr_modes = 0;
+    g_dcp.hdmi_crtc_off = true;
+    sim_cb_hotplug(&g_dcp, 0);
+    assert(g_con.connected && g_dcp.hdmi_off_unplug_wq.pending);
+    sim_cb_hotplug(&g_dcp, 1);
+    assert(!g_dcp.hdmi_off_unplug_wq.pending && g_hdmi.zero_modes_work.pending);
+
+    /* Order C: cb_hotplug(1) arrives BEFORE TimingElements(0) clears old modes. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.nr_modes = 18;
+    g_dcp.hdmi_crtc_off = true;
+    sim_cb_hotplug(&g_dcp, 0);
+    sim_cb_hotplug(&g_dcp, 1);
+    assert(!g_hdmi.zero_modes_work.pending);
+    sim_modes_replace(&g_dcp, 0);
+    assert(g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes.wedged);
+    /* Second empty TimingElements while already wedged returns false (no spurious uevent). */
+    assert(!dcp_hdmi_modes_ready(&g_dcp, 0));
+
+    /* Order D: Normal DPMS-off standby blink returning with valid modes never arms recovery. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.nr_modes = 18;
+    g_dcp.hdmi_crtc_off = true;
+    sim_cb_hotplug(&g_dcp, 0);
+    sim_modes_replace(&g_dcp, 18);
+    sim_cb_hotplug(&g_dcp, 1);
+    assert(!g_hdmi.zero_modes_work.pending && !g_hdmi.zero_modes.wedged);
+
+    /* 6c. Transient -EAGAIN from lower layer (AFK ring full) retries normally instead of stalling. */
+    reset_env(DCP_FIRMWARE_V_26_6_DESKTOP);
+    g_ep.compact = true;
+    set_hpd_low_ret = -EAGAIN;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(g_hdmi.zero_modes.wedged && g_hdmi.zero_modes_work.pending);
+    assert(g_hdmi.zero_modes.auto_probes == 2);
+    set_hpd_low_ret = 0;
+    assert(run_due_work());
+    assert(set_hpd_lows == 2 && set_hpd_highs == 1);
+
+    /* 6d. Reprobe pre-check failure (pmp_assert error) leaves blink hold untouched. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_hdmi.blink.held = 1000;
+    pmp_ret = -EIO;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(g_hdmi.blink.held == 1000);
+
+    /* 6e. Last auto probe transient reconnect failure retries once immediately without leaving port dead. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    for (int i = 0; i < 3; i++)
+        assert(run_due_work());
+    connect_fail_remaining = 1;
+    connect_fail_ret = -ETIMEDOUT;
+    assert(run_due_work());
+    /* 3 earlier probes + 1 failed connect + 1 immediate reserve retry = 5 connects. */
+    assert(dptx_disconnects == 4 && dptx_connects == 5);
+    assert(g_dcp.dptxport[0].connected && !g_hdmi.zero_modes_work.pending);
+
+    /* 6f. Persistent reconnect failure on last probe arms bounded delayed restore retries (2 s, 4 s, max 2). */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.t6041_ext_idle = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    for (int i = 0; i < 3; i++)
+        assert(run_due_work());
+    connect_fail_remaining = 4; /* fails both attempts of probe 4 + both attempts of restore retry #1 */
+    connect_fail_ret = -ETIMEDOUT;
+    assert(run_due_work());
+    assert(dptx_disconnects == 4 && dptx_connects == 5 && !g_dcp.dptxport[0].connected);
+    assert(pmp_idles == 1 && ext_kicks == 1);
+    /* Delayed restore retry #1 armed in +2 s. */
+    assert(g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes.restore_retries == 1);
+    assert(g_hdmi.zero_modes_work.due == jiffies + 2000);
+    /* Restore retry #1 also fails -> delayed restore retry #2 armed in +4 s. */
+    assert(run_due_work());
+    assert(!g_dcp.dptxport[0].connected && g_hdmi.zero_modes_work.pending);
+    assert(g_hdmi.zero_modes.restore_retries == 2);
+    assert(g_hdmi.zero_modes_work.due == jiffies + 4000);
+    /* Restore retry #2 succeeds -> link is back up and restore_retries resets to 0. */
+    assert(run_due_work());
+    assert(g_dcp.dptxport[0].connected && !g_hdmi.zero_modes_work.pending);
+    assert(g_hdmi.zero_modes.restore_retries == 0);
+
+    /* If even all restore retries fail, forced detect with connected=false still rescues a wedged sink. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    for (int i = 0; i < 3; i++)
+        assert(run_due_work());
+    connect_fail_remaining = 6; /* exhausts probe 4 + restore retry #1 + restore retry #2 */
+    connect_fail_ret = -ETIMEDOUT;
+    assert(run_due_work());
+    assert(run_due_work());
+    assert(run_due_work());
+    assert(!g_dcp.dptxport[0].connected && !g_hdmi.zero_modes_work.pending);
+    assert(g_hdmi.zero_modes.restore_retries == DCP_HDMI_ZERO_MODES_RESTORE_RETRIES);
+    g_con.connected = false;
+    dcp_hdmi_hotplug(&g_dcp, false);
+    assert(g_hdmi.zero_modes.wedged);
+    jiffies += DCP_HDMI_ZERO_MODES_COOLDOWN_MS;
+    set_modes_on_connect = true;
+    modes_on_connect_attempt = 10;
+    modes_on_connect_count = 16;
+    dcp_hdmi_probe_zero_modes(&g_con, false);
+    assert(g_hdmi.zero_modes_work.pending);
+    assert(run_due_work());
+    assert(g_dcp.dptxport[0].connected && g_con.connected && g_dcp.nr_modes == 16);
+    assert(dcp_hdmi_modes_ready(&g_dcp, 16));
+    /* Normal unplugged non-wedged port with connected=false never arms forced detect. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_con.connected = false;
+    dcp_hdmi_probe_zero_modes(&g_con, false);
+    assert(!g_hdmi.zero_modes_work.pending && !g_hdmi.zero_modes.wedged);
+
+    /* 7. Modes arriving during dcp_hdmi_hotplug GPIO read do not arm re-probe. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    hpd_read_hook = hook_set_modes_during_hpd_read;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(!g_hdmi.zero_modes_work.pending && !g_hdmi.zero_modes.wedged);
+
+    /* 8. Desktop 26.6 compact DPTX: normal pulse, transient/persistent set_hpd(true) restore, -ENOLINK. */
+    reset_env(DCP_FIRMWARE_V_26_6_DESKTOP);
+    g_ep.compact = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(set_hpd_lows == 1 && set_hpd_highs == 1 && dptx_disconnects == 0);
+
+    /* Desktop transient set_hpd(true) failure (-EAGAIN) retries once immediately and restores AP HPD. */
+    reset_env(DCP_FIRMWARE_V_26_6_DESKTOP);
+    g_ep.compact = true;
+    set_hpd_high_fail_remaining = 1;
+    set_hpd_high_fail_ret = -EAGAIN;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(set_hpd_lows == 1 && set_hpd_highs == 2 && pmp_idles == 0);
+
+    /* Desktop persistent set_hpd(true) failure on final probe arms delayed restore retry and recovers. */
+    reset_env(DCP_FIRMWARE_V_26_6_DESKTOP);
+    g_ep.compact = true;
+    g_dcp.t6041_ext_idle = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    for (int i = 0; i < 3; i++)
+        assert(run_due_work());
+    set_hpd_high_fail_remaining = 2;
+    set_hpd_high_fail_ret = -EAGAIN;
+    assert(run_due_work());
+    assert(pmp_idles == 1 && ext_kicks == 1);
+    assert(g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes.restore_retries == 1);
+    assert(run_due_work());
+    assert(!g_hdmi.zero_modes_work.pending && g_hdmi.zero_modes.restore_retries == 0);
+
+    /* Mid-pulse hdmi_crtc_off completes HPD pulse normally so DPMS-off zero-mode sink recovers. */
+    reset_env(DCP_FIRMWARE_V_26_6_DESKTOP);
+    g_ep.compact = true;
+    g_dcp.t6041_ext_idle = true;
+    set_crtc_off_during_sleep = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(set_hpd_lows == 1 && set_hpd_highs == 1);
+    assert(g_hdmi.zero_modes.wedged && g_hdmi.zero_modes_work.pending);
+
+    /* Desktop HPD drop during pulse clears hdmi_crtc_off and runs full unplug cleanup. */
+    reset_env(DCP_FIRMWARE_V_26_6_DESKTOP);
+    g_ep.compact = true;
+    g_dcp.t6041_ext_idle = true;
+    g_dcp.hdmi_crtc_off = true;
+    drop_hpd_during_sleep = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(set_hpd_lows == 1 && set_hpd_highs == 0);
+    assert(off_hold_ends == 1 && !g_dcp.hdmi_crtc_off);
+    assert(disconnect_events == 1 && dptx_disconnects == 1 && desktop_unplugged_calls == 1);
+    assert(ext_kicks == 1 && !g_hdmi.zero_modes.wedged);
+
+    /* Error-path PMP idle & ext-idle kick balance across Desktop & classic failures. */
+    reset_env(DCP_FIRMWARE_V_26_6_DESKTOP);
+    g_ep.compact = true;
+    g_dcp.t6041_ext_idle = true;
+    set_hpd_low_ret = -EIO;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(pmp_idles == 1 && ext_kicks == 1);
+
+    reset_env(DCP_FIRMWARE_V_27_0);
+    g_dcp.t6041_ext_idle = true;
+    disconnect_ret = -EBUSY;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(set_hpd_lows == 1 && set_hpd_highs == 1 && pmp_idles == 1 && ext_kicks == 1);
+
+    reset_env(DCP_FIRMWARE_V_14_7_TEMPLATE);
+    g_dcp.t6041_ext_idle = true;
+    select_ret = -ENODEV;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(set_hpd_lows == 1 && dptx_disconnects == 1 && pmp_idles == 1 && ext_kicks == 1);
+
+    /* Explicit allowlist: V_14_7_TEMPLATE and V_27_0 lower AP HPD before disconnect. */
+    reset_env(DCP_FIRMWARE_V_14_7_TEMPLATE);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(set_hpd_lows == 1 && dptx_disconnects == 1 && dptx_connects == 1);
+
+    reset_env(DCP_FIRMWARE_V_27_0);
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(run_due_work());
+    assert(set_hpd_lows == 1 && dptx_disconnects == 1 && dptx_connects == 1);
+
+    /* 9. Normal valid-modes HDMI, DPMS off with modes, Type-C borrowed, and excluded fw lines unaffected. */
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.nr_modes = 20;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    dcp_hdmi_probe_zero_modes(&g_con, true);
+    assert(!g_hdmi.zero_modes_work.pending);
+
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.hdmi_crtc_off = true;
+    g_dcp.nr_modes = 20;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    dcp_hdmi_probe_zero_modes(&g_con, true);
+    assert(!g_hdmi.zero_modes_work.pending);
+
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.active_typec_route = &g_pdev;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    dcp_hdmi_probe_zero_modes(&g_con, true);
+    assert(!g_hdmi.zero_modes_work.pending);
+
+    {
+        static const int excluded[] = {
+            DCP_FIRMWARE_UNKNOWN, DCP_FIRMWARE_V_12_3, DCP_FIRMWARE_V_14_7,
+            DCP_FIRMWARE_H17P, DCP_FIRMWARE_V_26_6, DCP_FIRMWARE_M4,
+        };
+        for (size_t i = 0; i < sizeof(excluded) / sizeof(excluded[0]); i++) {
+            reset_env(excluded[i]);
+            dcp_hdmi_hotplug(&g_dcp, true);
+            assert(!g_hdmi.zero_modes_work.pending);
+        }
+    }
+
+    reset_env(DCP_FIRMWARE_V_13_5);
+    g_dcp.external = true;
+    dcp_hdmi_hotplug(&g_dcp, true);
+    assert(!g_hdmi.zero_modes_work.pending);
+
+    assert(lock_mask == 0);
+    puts("HDMI zero-modes recovery passed");
+    return 0;
+}
+'''
+    return prefix + header_body + '\n' + hdmi_struct + '\n' + reprobe_func + '\n' + hdmi_funcs + '\n' + suffix

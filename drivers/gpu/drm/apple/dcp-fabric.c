@@ -6808,6 +6808,244 @@ void dcp_fabric_hdmi_retry(struct apple_dcp *dcp)
 	dcp_hdmi_connect_failed(dcp, ret);
 }
 
+static int dcp_fabric_hdmi_pulse_desktop(struct apple_dcp *dcp, bool *pulsed,
+					 bool *link_down)
+{
+	struct dptx_port *dptx = &dcp->dptxport[0];
+	int level, ret;
+
+	guard(mutex)(&dcp->hpd_mutex);
+	if (!dptx_service_available(dptx) || !dptx->connected ||
+	    !READ_ONCE(dptx->service->ep->compact))
+		return 0;
+
+	ret = dptxport_set_hpd(dptx->service, false);
+	if (ret)
+		return ret;
+
+	*pulsed = true;
+	msleep(100);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing))
+		return -ENODEV;
+
+	level = dcp_hdmi_hpd_value(dcp);
+	if (level == 0)
+		return -ENOLINK;
+
+	ret = dptxport_set_hpd(dptx->service, true);
+	if (ret && ret != -ENODEV && ret != -ESHUTDOWN) {
+		msleep(100);
+		if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing))
+			return -ENODEV;
+		if (dcp_hdmi_hpd_value(dcp) == 0)
+			return -ENOLINK;
+		ret = dptxport_set_hpd(dptx->service, true);
+	}
+	if (ret) {
+		*link_down = true;
+		return ret;
+	}
+	return level < 0 ? level : 0;
+}
+
+static int dcp_fabric_hdmi_reconnect_locked(struct apple_dcp *dcp)
+{
+	int level, ret;
+
+	ret = dcp_fixed_output_select(dcp);
+	if (!ret)
+		ret = dcp_dptx_connect(dcp, 0);
+	if (!ret || ret == -ENODEV || ret == -ESHUTDOWN)
+		return ret;
+
+	/*
+	 * Do not leave DPTX released while HPD stays high after a single
+	 * transient reconnect failure on the final or forced probe.
+	 */
+	msleep(DCP_HDMI_ZERO_MODES_SETTLE_MS);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
+	    dcp->active_typec_route || READ_ONCE(dcp->hdmi_yielded))
+		return -ENODEV;
+
+	level = dcp_hdmi_hpd_value(dcp);
+	if (level <= 0)
+		return level < 0 ? level : -ENOLINK;
+
+	ret = dcp_fixed_output_select(dcp);
+	if (!ret)
+		ret = dcp_dptx_connect(dcp, 0);
+	return ret;
+}
+
+/*
+ * Re-probe a fixed HDMI sink that DCP reported connected with zero valid modes
+ * (for example, a slow-waking projector or bridge that asserted HPD before its
+ * EDID/DDC was ready). Tear down the DPTX session while HPD stays high and
+ * reconnect it so DCP re-reads EDID and TimingElements from the DP-to-HDMI
+ * converter. Allowed while hdmi_crtc_off is set: the CRTC is off and cannot
+ * wake until valid modes arrive. Sets *@link_down if the probe disturbed DPTX
+ * or AP HPD and failed to restore it while HPD remained high.
+ */
+int dcp_fabric_hdmi_reprobe(struct apple_dcp *dcp, bool *link_down)
+{
+	struct apple_connector *con;
+	bool lowered_hpd = false;
+	bool lower_hpd;
+	int level, ret;
+
+	*link_down = false;
+
+	guard(mutex)(&dcp_typec_fabric_lock);
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
+	    dcp->active_typec_route || READ_ONCE(dcp->hdmi_yielded) ||
+	    !dcp->hdmi_hpd)
+		return -ENODEV;
+
+	con = READ_ONCE(dcp->connector);
+	if (!con || con != dcp->fixed_connector)
+		return -ENODEV;
+	if (READ_ONCE(dcp->nr_modes))
+		return -EALREADY;
+
+	level = dcp_hdmi_hpd_value(dcp);
+	if (level <= 0)
+		return level < 0 ? level : -ENOLINK;
+
+	ret = dcp_fabric_pmp_assert(dcp, "HDMI zero-mode re-probe");
+	if (ret)
+		return ret;
+
+	if (dcp->t6041_ext_idle) {
+		ret = dcp_ext_idle_wake(dcp);
+		if (ret) {
+			dcp_fabric_pmp_idle(dcp);
+			return ret;
+		}
+	}
+
+	/*
+	 * Drop any power-up blink hold only after all pre-checks succeed,
+	 * under fabric_lock -> unplug_lock -> hdmi->lock order, so our own
+	 * disconnect/pulse is not misheld as a power-up blink.
+	 */
+	dcp_hdmi_drop_blink(dcp);
+
+	/*
+	 * Desktop 26.x compact DPTX keeps dptxport[0] connected and uses AP HPD
+	 * pulses to make firmware re-read the converter (dcp_desktop_dp2hdmi_hpd()).
+	 */
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP) {
+		bool pulsed = false;
+
+		ret = dcp_fabric_hdmi_pulse_desktop(dcp, &pulsed, link_down);
+		if (!pulsed && !ret) {
+			ret = dcp_fabric_hdmi_reconnect_locked(dcp);
+			if (ret && ret != -ENOLINK && ret != -ENODEV)
+				*link_down = true;
+		}
+		if (ret == -ENOLINK) {
+			dcp_hdmi_off_hold_end(dcp);
+			if (READ_ONCE(con->connected)) {
+				disconnected_hpd_event(con);
+				dcp_dptx_disconnect(dcp, 0);
+				dcp_fabric_hdmi_unplugged_locked(dcp);
+			} else {
+				dcp_fabric_pmp_idle(dcp);
+			}
+			if (dcp->t6041_ext_idle)
+				dcp_ext_idle_kick(dcp);
+			return ret;
+		}
+		if (ret) {
+			dcp_fabric_pmp_idle(dcp);
+			if (dcp->t6041_ext_idle)
+				dcp_ext_idle_kick(dcp);
+		}
+		return ret;
+	}
+
+	/*
+	 * Explicit firmware lines that drive AP HPD in dcp_dptx_connect_raw():
+	 * lower AP HPD before releasing the display so firmware sees a clean
+	 * disconnect before re-enumeration.
+	 */
+	lower_hpd = (dcp->fw_compat == DCP_FIRMWARE_V_13_5 && dcp->rtkit_adopted) ||
+		    dcp->fw_compat == DCP_FIRMWARE_V_14_7_TEMPLATE ||
+		    dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+	if (lower_hpd) {
+		scoped_guard(mutex, &dcp->hpd_mutex) {
+			if (dptx_service_available(&dcp->dptxport[0]) &&
+			    dcp->dptxport[0].connected) {
+				ret = dptxport_set_hpd(dcp->dptxport[0].service,
+						       false);
+				if (!ret)
+					lowered_hpd = true;
+				else
+					dev_dbg(dcp->dev,
+						"HDMI zero-mode re-probe: set_hpd(0) failed: %d\n",
+						ret);
+			}
+		}
+	}
+
+	ret = dcp_dptx_disconnect(dcp, 0);
+	if (ret) {
+		if (lowered_hpd && dcp_hdmi_hpd_value(dcp) > 0) {
+			scoped_guard(mutex, &dcp->hpd_mutex) {
+				if (dptx_service_available(&dcp->dptxport[0]) &&
+				    dcp->dptxport[0].connected &&
+				    dptxport_set_hpd(dcp->dptxport[0].service,
+						     true))
+					*link_down = true;
+			}
+		}
+		dcp_fabric_pmp_idle(dcp);
+		if (dcp->t6041_ext_idle)
+			dcp_ext_idle_kick(dcp);
+		return ret;
+	}
+
+	msleep(DCP_HDMI_ZERO_MODES_SETTLE_MS);
+
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
+	    dcp->active_typec_route || READ_ONCE(dcp->hdmi_yielded)) {
+		dcp_fabric_pmp_idle(dcp);
+		if (dcp->t6041_ext_idle)
+			dcp_ext_idle_kick(dcp);
+		return -ENODEV;
+	}
+
+	level = dcp_hdmi_hpd_value(dcp);
+	if (level <= 0) {
+		if (!level) {
+			dcp_hdmi_off_hold_end(dcp);
+			if (READ_ONCE(con->connected))
+				disconnected_hpd_event(con);
+		} else {
+			*link_down = true;
+		}
+		dcp_fabric_pmp_idle(dcp);
+		if (dcp->t6041_ext_idle)
+			dcp_ext_idle_kick(dcp);
+		return level < 0 ? level : -ENOLINK;
+	}
+
+	ret = dcp_fabric_hdmi_reconnect_locked(dcp);
+	if (ret == -ENOLINK) {
+		dcp_hdmi_off_hold_end(dcp);
+		if (READ_ONCE(con->connected))
+			disconnected_hpd_event(con);
+	} else if (ret && ret != -ENODEV) {
+		*link_down = true;
+	}
+	if (ret) {
+		dcp_fabric_pmp_idle(dcp);
+		if (dcp->t6041_ext_idle)
+			dcp_ext_idle_kick(dcp);
+	}
+	return ret;
+}
+
 static const struct dcp_fabric_hdmi_ops dcp_hdmi_ops = {
 	.borrowed = dcp_hdmi_borrowed,
 	.keep_order = dcp_hdmi_keep_order,

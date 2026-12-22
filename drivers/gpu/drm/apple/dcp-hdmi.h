@@ -246,8 +246,202 @@ static inline void dcp_hdmi_blink_reset(struct dcp_hdmi_blink *b)
 }
 
 /*
+ * Fixed HDMI sink connected with zero valid modes (for example, a slow-waking
+ * projector or bridge that asserts HPD before its EDID/DDC is ready). DCP
+ * enumerates the DP-to-HDMI converter, reads no valid timings, and reports
+ * connected with nr_modes == 0 while HPD stays continuously high; nothing
+ * re-probes the link until HPD toggles. Schedule bounded exponential-backoff
+ * re-probes (2 s, 4 s, 8 s, 16 s) and allow bounded, exponentially backed-off
+ * forced DRM detect probes (2 s, 4 s, 8 s, 16 s cooldown, max 4 per wedge) so
+ * repeated compositor GETCONNECTOR polls on a broken DDC sink cannot loop.
+ *
+ * The caller serializes these with the HDMI port's lock; times are jiffies.
+ */
+#define DCP_HDMI_ZERO_MODES_PROBES		4
+#define DCP_HDMI_ZERO_MODES_FORCED_PROBES	4
+#define DCP_HDMI_ZERO_MODES_RESTORE_RETRIES	2
+#define DCP_HDMI_ZERO_MODES_DELAY_MS		2000
+#define DCP_HDMI_ZERO_MODES_COOLDOWN_MS		2000
+#define DCP_HDMI_ZERO_MODES_SETTLE_MS		200
+
+struct dcp_hdmi_zero_modes {
+	u64 generation;		/* advances on each fresh wedge or cancel */
+	unsigned long probe_at;	/* when a zero-modes probe last queued or ended */
+	u32 auto_probes;	/* bounded auto-probes attempted for this wedge */
+	u32 forced_probes;	/* bounded forced-detect probes for this wedge */
+	u32 restore_retries;	/* bounded delayed retries if link stayed down */
+	bool wedged;		/* fixed HDMI connected with 0 valid modes */
+	bool probing;		/* a zero-modes recovery probe is queued/running */
+	bool probe_auto;	/* running probe belongs to the bounded auto sequence */
+	bool probe_restore;	/* running probe is a delayed link-restore retry */
+};
+
+/*
+ * Arm bounded automatic re-probing when fixed HDMI reports connected with zero
+ * valid modes while HPD is high. Returns true and fills @delay_ms when the
+ * caller should queue the delayed re-probe work.
+ */
+static inline bool dcp_hdmi_zero_modes_arm(struct dcp_hdmi_zero_modes *z,
+					   bool enabled, unsigned long now,
+					   unsigned int *delay_ms)
+{
+	bool fresh = !z->wedged;
+
+	if (!enabled)
+		return false;
+	z->wedged = true;
+	if (fresh) {
+		z->generation++;
+		z->auto_probes = 0;
+		z->forced_probes = 0;
+		z->restore_retries = 0;
+	}
+	if (z->probing) {
+		if (fresh || !z->auto_probes)
+			z->probe_auto = true;
+		return false;
+	}
+	if (z->auto_probes >= DCP_HDMI_ZERO_MODES_PROBES)
+		return false;
+	*delay_ms = DCP_HDMI_ZERO_MODES_DELAY_MS << z->auto_probes;
+	z->auto_probes++;
+	z->probing = true;
+	z->probe_auto = true;
+	z->probe_restore = false;
+	z->probe_at = dcp_hdmi_blink_stamp(now);
+	return true;
+}
+
+/*
+ * Claim a queued zero-modes re-probe at worker start. Returns false if the
+ * wedge was already cancelled or the port was disabled. If a fresh wedge armed
+ * while the worker was starting (auto_probes == 0), count this run as probe 1.
+ */
+static inline bool dcp_hdmi_zero_modes_probe_start(struct dcp_hdmi_zero_modes *z,
+						   bool enabled, u64 *gen,
+						   u32 *attempt, bool *is_auto,
+						   bool *is_restore)
+{
+	if (!enabled || !z->probing || !z->wedged) {
+		z->probing = false;
+		z->probe_auto = false;
+		z->probe_restore = false;
+		return false;
+	}
+	if (z->probe_auto && !z->auto_probes)
+		z->auto_probes = 1;
+	*gen = z->generation;
+	*is_auto = z->probe_auto;
+	*is_restore = z->probe_restore;
+	*attempt = z->probe_restore ? z->restore_retries : z->auto_probes;
+	return true;
+}
+
+/*
+ * Bounded, exponentially backed-off forced DRM detect probe for a fixed HDMI
+ * sink wedged with zero valid modes.
+ */
+static inline bool dcp_hdmi_zero_modes_probe(struct dcp_hdmi_zero_modes *z,
+					     bool enabled, unsigned long now)
+{
+	unsigned long cooldown;
+
+	if (!enabled || z->probing ||
+	    z->forced_probes >= DCP_HDMI_ZERO_MODES_FORCED_PROBES)
+		return false;
+	cooldown = msecs_to_jiffies(DCP_HDMI_ZERO_MODES_COOLDOWN_MS <<
+				    z->forced_probes);
+	if (z->probe_at && time_before(now, z->probe_at + cooldown))
+		return false;
+	if (!z->wedged) {
+		z->wedged = true;
+		z->generation++;
+	}
+	z->forced_probes++;
+	z->probing = true;
+	z->probe_auto = false;
+	z->probe_restore = false;
+	z->probe_at = dcp_hdmi_blink_stamp(now);
+	return true;
+}
+
+/*
+ * Finish a zero-modes re-probe. Always stamps completion time so forced detect
+ * respects the cooldown after a probe finishes. If the sink is still wedged
+ * and this belongs to the bounded automatic sequence with remaining budget,
+ * arm the next backoff probe. Otherwise, if the probe left DPTX or AP HPD down
+ * while HPD stayed high (@link_down), arm a bounded delayed restore retry.
+ */
+static inline bool dcp_hdmi_zero_modes_probe_end(struct dcp_hdmi_zero_modes *z,
+						 bool enabled, unsigned long now,
+						 bool link_down,
+						 unsigned int *next_delay_ms)
+{
+	bool auto_retry = z->probe_auto;
+
+	z->probing = false;
+	z->probe_auto = false;
+	z->probe_restore = false;
+	z->probe_at = dcp_hdmi_blink_stamp(now);
+	if (!link_down)
+		z->restore_retries = 0;
+	if (!enabled || !z->wedged)
+		return false;
+	if (auto_retry && z->auto_probes < DCP_HDMI_ZERO_MODES_PROBES) {
+		*next_delay_ms = DCP_HDMI_ZERO_MODES_DELAY_MS << z->auto_probes;
+		z->auto_probes++;
+		z->probing = true;
+		z->probe_auto = true;
+		return true;
+	}
+	if (link_down &&
+	    z->restore_retries < DCP_HDMI_ZERO_MODES_RESTORE_RETRIES) {
+		*next_delay_ms = DCP_HDMI_ZERO_MODES_DELAY_MS <<
+				 z->restore_retries;
+		z->restore_retries++;
+		z->probing = true;
+		z->probe_restore = true;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Revoke zero-modes recovery (valid modes arrived, HPD fell, or pipeline left
+ * its fixed HDMI attachment). Returns whether the sink had been wedged.
+ * Clears @probing only when the caller cancelled pending work before the worker
+ * started, preserving ownership for a running worker.
+ */
+static inline bool dcp_hdmi_zero_modes_cancel(struct dcp_hdmi_zero_modes *z,
+					      bool pending_cancelled)
+{
+	bool was_wedged = z->wedged;
+
+	if (was_wedged)
+		z->generation++;
+	z->wedged = false;
+	z->auto_probes = 0;
+	z->forced_probes = 0;
+	z->restore_retries = 0;
+	z->probe_at = 0;
+	if (pending_cancelled) {
+		z->probing = false;
+		z->probe_auto = false;
+		z->probe_restore = false;
+	}
+	return was_wedged;
+}
+
+/* Nothing is wedged or pending across a stop of the port's work. */
+static inline void dcp_hdmi_zero_modes_reset(struct dcp_hdmi_zero_modes *z)
+{
+	*z = (struct dcp_hdmi_zero_modes){};
+}
+
+/*
  * Service requests of the DP-to-HDMI converter behind a built-in HDMI port,
- * and its power-up blink. Every call is a no-op for any other DCP.
+ * its power-up blink, and zero-mode hotplug recovery. Every call is a no-op
+ * for any other DCP.
  */
 int dcp_hdmi_init(struct apple_dcp *dcp);
 void dcp_hdmi_enable(struct apple_dcp *dcp);
@@ -259,6 +453,11 @@ void dcp_hdmi_hpd_observed(struct apple_dcp *dcp, bool high, bool debounced);
 bool dcp_hdmi_hold_unplug(struct apple_dcp *dcp);
 bool dcp_hdmi_replugged(struct apple_dcp *dcp);
 void dcp_hdmi_drop_hold(struct apple_dcp *dcp, const char *why);
+void dcp_hdmi_drop_blink(struct apple_dcp *dcp);
+void dcp_hdmi_hotplug(struct apple_dcp *dcp, bool connected);
+bool dcp_hdmi_modes_ready(struct apple_dcp *dcp, unsigned int nr_modes);
+void dcp_hdmi_probe_zero_modes(struct apple_connector *connector,
+			       bool connected);
 /* dcp.c: the unplug held for a powered-off HDMI output is over. */
 void dcp_hdmi_off_hold_end(struct apple_dcp *dcp);
 

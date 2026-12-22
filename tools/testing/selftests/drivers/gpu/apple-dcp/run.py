@@ -151,6 +151,8 @@ def main():
         ('lifecycle', 'fast-replug-bounce', lifecycle.bounce, ((),),
          ('-Wno-unused-variable', '-Wno-unused-function', '-Wno-unused-but-set-variable')),
         ('lifecycle', 'stale-crtc-poweroff', lifecycle.poweroff_replug, ((),), ()),
+        ('lifecycle', 'hdmi-zero-modes', lifecycle.hdmi_zero_modes, ((),),
+         ('-Wno-unused-function',)),
         ('lifecycle', 'dropped-swap-teardown', lifecycle.dropped, ((),),
          ('-Wno-unused-variable', '-Wno-unused-function', '-Wno-unused-but-set-variable')),
         ('lifecycle', 'dwc3-teardown', lifecycle.teardown, (('all',),), ()),

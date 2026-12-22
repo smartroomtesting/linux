@@ -50,6 +50,7 @@
 #include "av.h"
 #include "cec.h"
 #include "dcp.h"
+#include "dcp-hdmi.h"
 #include "dcp-hdr-metadata.h"
 #include "dcp-hdcp-drv.h"
 #include "dcp-edr.h"
@@ -4127,6 +4128,8 @@ void dcp_hotplug(struct work_struct *work)
 	}
 
 notify:
+	if (connector == dcp->fixed_connector && !READ_ONCE(dcp->active_typec_route))
+		dcp_hdmi_hotplug(dcp, connected);
 	dcp_test_point(dcp, DCP_TEST_HOTPLUG_EVENT);
 	if (connected && connector == dcp->fixed_connector)
 		dcp_cec_poll_edid(dcp);
@@ -4738,6 +4741,14 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 	    READ_ONCE(dcp->connector->dcp) == to_platform_device(dcp->dev))
 		ready = dcp->connector;
 	mutex_unlock(&dcp->modes_lock);
+
+	if (!ret && dcp_hdmi_modes_ready(dcp, nr_modes) && !ready) {
+		struct apple_connector *con = READ_ONCE(dcp->connector);
+
+		if (con && dcp->dev && con == dcp->fixed_connector &&
+		    READ_ONCE(con->dcp) == to_platform_device(dcp->dev))
+			ready = con;
+	}
 
 	/*
 	 * Described again after a withdrawal it was kept connected through,

@@ -3598,6 +3598,224 @@ static void fabric_reconnect_error_test(struct kunit *test)
 	hpd_fake_expect_up(test, &f);
 }
 
+static void hdmi_zero_modes_auto_probe_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	unsigned int delay_ms = 0;
+	u64 gen = 0;
+	u32 attempt = 0;
+	bool is_auto = false, is_restore = false;
+	struct dcp_hdmi_zero_modes z;
+
+	dcp_hdmi_zero_modes_reset(&z);
+
+	/* Disabled port never arms. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_arm(&z, false, t, &delay_ms));
+	KUNIT_EXPECT_FALSE(test, z.wedged);
+
+	/* Initial wedge arms probe 1 at 2 s; duplicate hotplugs do not re-arm. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_arm(&z, true, t, &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 2000U);
+	KUNIT_EXPECT_TRUE(test, z.wedged);
+	KUNIT_EXPECT_TRUE(test, z.probing);
+	KUNIT_EXPECT_EQ(test, z.auto_probes, 1U);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_arm(&z, true, relink_ms(t, 500), &delay_ms));
+
+	/* Bounded backoff: 2 s, 4 s, 8 s, 16 s, then stop. */
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							  &is_auto, &is_restore));
+	KUNIT_EXPECT_EQ(test, attempt, 1U);
+	KUNIT_EXPECT_TRUE(test, is_auto);
+	KUNIT_EXPECT_FALSE(test, is_restore);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 4200),
+							false, &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 4000U);
+
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							  &is_auto, &is_restore));
+	KUNIT_EXPECT_EQ(test, attempt, 2U);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 10400),
+							false, &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 8000U);
+
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							  &is_auto, &is_restore));
+	KUNIT_EXPECT_EQ(test, attempt, 3U);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 20600),
+							false, &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 16000U);
+
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							  &is_auto, &is_restore));
+	KUNIT_EXPECT_EQ(test, attempt, 4U);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 38800),
+							 false, &delay_ms));
+	KUNIT_EXPECT_FALSE(test, z.probing);
+	KUNIT_EXPECT_TRUE(test, z.wedged);
+	KUNIT_EXPECT_EQ(test, z.auto_probes, DCP_HDMI_ZERO_MODES_PROBES);
+
+	/* Repeated 0-mode hotplugs after budget exhaustion do not storm. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_arm(&z, true, relink_ms(t, 45000), &delay_ms));
+	KUNIT_EXPECT_FALSE(test, z.probing);
+
+	/* Delayed link-restore retries (2 s, 4 s, max 2) when last probe leaves link down. */
+	dcp_hdmi_zero_modes_reset(&z);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_arm(&z, true, t, &delay_ms));
+	z.auto_probes = DCP_HDMI_ZERO_MODES_PROBES;
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 4200),
+							true, &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 2000U);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							  &is_auto, &is_restore));
+	KUNIT_EXPECT_FALSE(test, is_auto);
+	KUNIT_EXPECT_TRUE(test, is_restore);
+	KUNIT_EXPECT_EQ(test, attempt, 1U);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 6400),
+							true, &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 4000U);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							  &is_auto, &is_restore));
+	KUNIT_EXPECT_EQ(test, attempt, 2U);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 10600),
+							 true, &delay_ms));
+	KUNIT_EXPECT_FALSE(test, z.probing);
+	KUNIT_EXPECT_EQ(test, z.restore_retries, DCP_HDMI_ZERO_MODES_RESTORE_RETRIES);
+}
+
+static void hdmi_zero_modes_forced_probe_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	unsigned int delay_ms = 0;
+	u64 gen = 0;
+	u32 attempt = 0;
+	bool is_auto = false, is_restore = false;
+	struct dcp_hdmi_zero_modes z;
+
+	dcp_hdmi_zero_modes_reset(&z);
+
+	/* Exhaust auto-probes, then verify forced detect cooldown and cap. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_arm(&z, true, t, &delay_ms));
+	z.auto_probes = DCP_HDMI_ZERO_MODES_PROBES;
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 4200),
+							 false, &delay_ms));
+
+	/* Forced probe 1: 2 s cooldown from probe completion (4200 ms), not start (0 ms). */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 5000)));
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 6200)));
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							  &is_auto, &is_restore));
+	KUNIT_EXPECT_FALSE(test, is_auto);
+	KUNIT_EXPECT_FALSE(test, is_restore);
+	/* Concurrent forced detect while probing is rejected. */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 9000)));
+	/* Forced detect after budget exhaustion does not restart auto-probes. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 8500),
+							 false, &delay_ms));
+	KUNIT_EXPECT_FALSE(test, z.probing);
+
+	/* Forced probes 2..4 enforce escalating cooldowns (4 s, 8 s, 16 s). */
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 12499)));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 12500)));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 13000),
+							 false, &delay_ms));
+
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 20999)));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 21000)));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 22000),
+							 false, &delay_ms));
+
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 37999)));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 38000)));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 39000),
+							 false, &delay_ms));
+
+	/* Cap reached: no 5th forced probe even long after cooldown. */
+	KUNIT_EXPECT_EQ(test, z.forced_probes, DCP_HDMI_ZERO_MODES_FORCED_PROBES);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_probe(&z, true, relink_ms(t, 150000)));
+
+	/* Forced detect arriving before initial hotplug still promotes to auto retries. */
+	dcp_hdmi_zero_modes_reset(&z);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_probe(&z, true, t));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_arm(&z, true, relink_ms(t, 100), &delay_ms));
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 2500),
+							false, &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 2000U);
+	KUNIT_EXPECT_EQ(test, z.auto_probes, 1U);
+}
+
+static void hdmi_zero_modes_cancel_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	unsigned int delay_ms = 0;
+	u64 gen = 0, prev_gen;
+	u32 attempt = 0;
+	bool is_auto = false, is_restore = false;
+	struct dcp_hdmi_zero_modes z;
+
+	/* Pending cancel clears wedged and probing; valid modes report recovery once. */
+	dcp_hdmi_zero_modes_reset(&z);
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_arm(&z, true, t, &delay_ms));
+	prev_gen = z.generation;
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_cancel(&z, true));
+	KUNIT_EXPECT_NE(test, z.generation, prev_gen);
+	KUNIT_EXPECT_FALSE(test, z.wedged);
+	KUNIT_EXPECT_FALSE(test, z.probing);
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_cancel(&z, true));
+
+	/* Cancel while running preserves probing ownership and stops re-arm. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_arm(&z, true, relink_ms(t, 5000), &delay_ms));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_cancel(&z, false));
+	KUNIT_EXPECT_FALSE(test, z.wedged);
+	KUNIT_EXPECT_TRUE(test, z.probing);
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							   &is_auto, &is_restore));
+	KUNIT_EXPECT_FALSE(test, z.probing);
+
+	/* Cancel while running followed by immediate re-arm before worker start never logs 0/4. */
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_arm(&z, true, relink_ms(t, 10000), &delay_ms));
+	KUNIT_EXPECT_TRUE(test, dcp_hdmi_zero_modes_cancel(&z, false));
+	KUNIT_EXPECT_FALSE(test, dcp_hdmi_zero_modes_arm(&z, true, relink_ms(t, 10100), &delay_ms));
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_start(&z, true, &gen, &attempt,
+							  &is_auto, &is_restore));
+	KUNIT_EXPECT_EQ(test, attempt, 1U);
+	KUNIT_EXPECT_TRUE(test, is_auto);
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_zero_modes_probe_end(&z, true, relink_ms(t, 12300),
+							false, &delay_ms));
+	KUNIT_EXPECT_EQ(test, delay_ms, 4000U);
+	KUNIT_EXPECT_EQ(test, z.auto_probes, 2U);
+
+	/* Reset on disable clears everything cleanly. */
+	dcp_hdmi_zero_modes_reset(&z);
+	KUNIT_EXPECT_FALSE(test, z.wedged);
+	KUNIT_EXPECT_FALSE(test, z.probing);
+	KUNIT_EXPECT_EQ(test, z.auto_probes, 0U);
+}
+
 static void fabric_hdmi_hpd_retrain_test(struct kunit *test)
 {
 	/* Long HPD drop while DPTX stayed connected and mode valid: retrain. */
@@ -3638,6 +3856,9 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(hdmi_blink_unplug_test),
 	KUNIT_CASE(hdmi_blink_window_test),
 	KUNIT_CASE(hdmi_blink_handover_test),
+	KUNIT_CASE(hdmi_zero_modes_auto_probe_test),
+	KUNIT_CASE(hdmi_zero_modes_forced_probe_test),
+	KUNIT_CASE(hdmi_zero_modes_cancel_test),
 	KUNIT_CASE(fabric_t6030_dual_policy_test),
 	KUNIT_CASE(fabric_t6030_clock_routes_test),
 	KUNIT_CASE(fabric_t6030_clock_header_parity_test),

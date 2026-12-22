@@ -3557,9 +3557,14 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 			"dcp_dptx_connect: no link configuration on port %u yet, asserting HPD\n",
 			port);
 	} else if (!ret) {
-		dev_err(dcp->dev,
-			"dcp_dptx_connect: timed out waiting for port %u link configuration\n",
-			port);
+		if (recovery)
+			dev_dbg(dcp->dev,
+				"dcp_dptx_connect: timed out waiting for port %u link configuration\n",
+				port);
+		else
+			dev_err(dcp->dev,
+				"dcp_dptx_connect: timed out waiting for port %u link configuration\n",
+				port);
 		ret = -ETIMEDOUT;
 		goto out_withdraw;
 	} else {
@@ -3634,9 +3639,12 @@ out_withdraw:
 	dcp_dptx_gate_open(dcp);
 	/*
 	 * A T8132 dcpext's release lowers only the HPD of a connected port, so
-	 * a withdrawn one lowers its HPD here.
+	 * a withdrawn one lowers its HPD here. Non-retained Type-C outputs on
+	 * other SoCs also asserted synthetic HPD above and must drop it before
+	 * releasing the display so firmware is not left with HPD stuck high.
 	 */
-	if (t8132 && dcp_is_typec_output(dcp) &&
+	if ((t8132 || (!dcp_t8132_ext_hw(dcp) && !dcp_is_retained_external(dcp) && !late_hpd)) &&
+	    dcp_is_typec_output(dcp) &&
 	    dptx_service_available(&dcp->dptxport[port])) {
 		err = dptxport_set_hpd(dcp->dptxport[port].service, false);
 		if (err)
@@ -4969,7 +4977,8 @@ static void dcp_typec_dropped_work(struct work_struct *work)
 	if (!run)
 		goto out;
 
-	dcp_dptx_recover_irq(dcp);
+	dev_dbg(dcp->dev, "dropped Type-C sink recovery probe returned %d\n",
+		dcp_dptx_recover_irq(dcp));
 
 out:
 	spin_lock_irqsave(&dcp->relink_lock, flags);
@@ -7817,6 +7826,26 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	if (dcp_typec_keep_dptx_on_dpms(dcp)) {
 		cancel_delayed_work(&dcp->typec_reconnect_wq);
 		return _dcp_poweroff(dcp, false);
+	}
+
+	/*
+	 * DCP already reported this Type-C sink disconnected while cable HPD
+	 * stayed high (e.g. a TV behind a DP-to-HDMI adapter entering standby,
+	 * or a DP KVM switched away). The compositor is disabling the CRTC in
+	 * response to that disconnect rather than requesting DPMS off on a
+	 * connected display, and will not call dcp_poweron() until the sink
+	 * reconnects. Leave typec_crtc_off clear so dropped-sink recovery
+	 * probes, forced detect, and sink IRQ_HPD recovery remain enabled, and
+	 * do not tear down DPTX under an in-flight recovery probe.
+	 */
+	if (dcp_is_typec_output(dcp) && !dcp->external_native &&
+	    dcp->fw_compat != DCP_FIRMWARE_H17P) {
+		struct apple_connector *connector = READ_ONCE(dcp->connector);
+
+		if (connector && !READ_ONCE(connector->connected)) {
+			cancel_delayed_work(&dcp->typec_reconnect_wq);
+			return _dcp_poweroff(dcp, false);
+		}
 	}
 
 	/*

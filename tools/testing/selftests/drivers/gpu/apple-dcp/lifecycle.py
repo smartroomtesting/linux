@@ -1184,6 +1184,23 @@ int main(void)
  assert(!dcp.dptxport[0].connected && !dcp.typec_reconnect_wq.pending);
  assert(dcp.typec_crtc_off);
 
+ /*
+  * DCP dropped a Type-C sink while cable HPD stayed high (e.g. a TV behind a
+  * DP-to-HDMI adapter entering standby). The compositor powers off the CRTC
+  * for a disconnected connector; typec_crtc_off must stay false and DPTX must
+  * stay untouched so dropped-sink recovery probes, forced detect, and sink
+  * IRQ_HPD recovery remain active.
+  */
+ init(4, 4); connector.connected = false; dcp_poweroff(&pdev);
+ assert(poweroffs == 1 && hpd_drops == 0 && disconnects == 0 && retries == 0);
+ assert(dcp.dptxport[0].connected && !dcp.typec_reconnect_wq.pending);
+ assert(!dcp.typec_crtc_off);
+
+ /* A native external pipe still runs its own retry when disconnected. */
+ init(4, 4); dcp.external_native = true; connector.connected = false; dcp_poweroff(&pdev);
+ assert(poweroffs == 1 && hpd_drops == 1 && disconnects == 1 && retries == 1);
+ assert(!dcp.dptxport[0].connected && dcp.typec_crtc_off);
+
  /* A successful replacement modeset refreshes the token before later DPMS. */
  init(5, 4); dcp.crtc_unplugs = dcp.typec_unplugs; dcp_poweroff(&pdev);
  assert(poweroffs == 1 && hpd_drops == 1 && disconnects == 1);

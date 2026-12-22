@@ -201,6 +201,18 @@
 	apple,typec-mux-indices = <4 4 4 4>;
 	apple,typec-dptx-phys = <0 1 2 3>;
 
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext2_audio: endpoint {
+				remote-endpoint = <&dpaudio3_dcp>;
+			};
+		};
+	};
+
 	typec-routes {
 		route@3 {
 			reg = <3>;
@@ -225,6 +237,18 @@
 	apple,typec-mux-indices = <6 6 6 6>;
 	apple,typec-dptx-phys = <0 1 2 3>;
 
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dcpext3_audio: endpoint {
+				remote-endpoint = <&dpaudio4_dcp>;
+			};
+		};
+	};
+
 	typec-routes {
 		route@3 {
 			reg = <3>;
@@ -233,6 +257,51 @@
 			port {
 				dcpext3_typec3: endpoint {
 					remote-endpoint = <&typec3_dcpext3>;
+				};
+			};
+		};
+	};
+};
+
+/ {
+	/*
+	 * Wire DisplayPort audio for dcpext2 (SIO channel 0x6a, ps_dpa3) and
+	 * dcpext3 (SIO channel 0x6c, ps_dpa4) alongside dpaudio1/2 so all
+	 * external USB-C displays have independent ALSA PCM cards.
+	 */
+	dpaudio3: audio-controller-3 {
+		compatible = "apple,t6020-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x6a>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa3>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio3_dcp: endpoint {
+					remote-endpoint = <&dcpext2_audio>;
+				};
+			};
+		};
+	};
+
+	dpaudio4: audio-controller-4 {
+		compatible = "apple,t6020-dpaudio", "apple,dpaudio";
+		dmas = <&sio 0x6c>;
+		dma-names = "tx";
+		power-domains = <&ps_dpa4>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				dpaudio4_dcp: endpoint {
+					remote-endpoint = <&dcpext3_audio>;
 				};
 			};
 		};

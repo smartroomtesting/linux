@@ -1076,6 +1076,7 @@ struct apple_dcp {
  bool t6041_dpms, dpms_stop_ok, t6041_ext_idle;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
+ unsigned int nr_modes;
  int hdmi_off_lock;
  void *active_typec_route;
  u64 external_crtc_generation, typec_unplugs, crtc_unplugs;
@@ -1146,6 +1147,11 @@ static void dcp_ext_idle_kick(struct apple_dcp *d)
  idle_kicks++;
 }
 static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
+static void dcp_hdmi_off_hold_end(struct apple_dcp *d)
+{
+ if (d->hdmi_off_ready)
+  d->hdmi_crtc_off = false;
+}
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
 static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
@@ -1161,7 +1167,7 @@ static void init(u64 released, u64 claimed)
  dcp = (struct apple_dcp){
   .typec_output = true, .typec_cable_connected = true,
   .typec_unplugs = released, .crtc_unplugs = claimed,
-  .connector = &connector,
+  .connector = &connector, .nr_modes = 1,
  };
  dcp.dptxport[0].available = dcp.dptxport[0].connected = true;
  dcp.typec_reconnect_wq.pending = true;
@@ -1242,12 +1248,38 @@ int main(void)
   for (int hpd = -1; hpd <= 1; hpd++) {
    init(0, 0);
    dcp.typec_output = false;
+   dcp.hdmi_off_ready = true;
    dcp.hdmi_hpd = &hpd;
    dcp.t6041_ext_idle = enabled;
    dcp_poweroff(&pdev);
    assert(poweroffs == 1 && disconnects == (hpd == 0));
    assert(idle_kicks == (enabled && hpd == 0));
+   /* Connected DPMS off latches hdmi_crtc_off; confirmed low HPD clears it. */
+   assert(dcp.hdmi_crtc_off == (hpd != 0));
   }
+ }
+ /* Fixed HDMI CRTC teardown after a real unplug never latches hdmi_crtc_off. */
+ {
+  int hpd = 1;
+  init(0, 0);
+  dcp.typec_output = false;
+  dcp.hdmi_off_ready = true;
+  dcp.hdmi_hpd = &hpd;
+  connector.connected = false;
+  dcp_poweroff(&pdev);
+  assert(poweroffs == 1 && disconnects == 0 && !dcp.hdmi_crtc_off);
+ }
+ /* Fixed HDMI CRTC teardown while connected with 0 valid modes never latches hdmi_crtc_off. */
+ {
+  int hpd = 1;
+  init(0, 0);
+  dcp.typec_output = false;
+  dcp.hdmi_off_ready = true;
+  dcp.hdmi_hpd = &hpd;
+  dcp.nr_modes = 0;
+  connector.connected = true;
+  dcp_poweroff(&pdev);
+  assert(poweroffs == 1 && disconnects == 0 && !dcp.hdmi_crtc_off);
  }
  puts("stale CRTC power-off ownership passed");
  return 0;

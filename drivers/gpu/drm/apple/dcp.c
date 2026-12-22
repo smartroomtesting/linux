@@ -7866,12 +7866,18 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	}
 	/*
 	 * The fixed HDMI output: a display left without a signal goes to standby, and some
-	 * drop HPD for about a second as they do. Hold that unplug (see dcpep_cb_hotplug()).
+	 * drop HPD for about a second as they do. Hold that unplug (see dcpep_cb_hotplug()),
+	 * unless the connector is already disconnected or has no valid modes.
 	 */
 	if (dcp->hdmi_off_ready && !dcp_is_typec_output(dcp) && dcp->hdmi_hpd &&
 	    !READ_ONCE(dcp->active_typec_route)) {
-		guard(mutex)(&dcp->hdmi_off_lock);
-		WRITE_ONCE(dcp->hdmi_crtc_off, true);
+		struct apple_connector *connector = READ_ONCE(dcp->connector);
+
+		if ((!connector || READ_ONCE(connector->connected)) &&
+		    READ_ONCE(dcp->nr_modes)) {
+			guard(mutex)(&dcp->hdmi_off_lock);
+			WRITE_ONCE(dcp->hdmi_crtc_off, true);
+		}
 	}
 
 	stop_confirmed = _dcp_poweroff(dcp, false);
@@ -7906,6 +7912,7 @@ static bool dcp_crtc_poweroff(struct platform_device *pdev)
 	} else if (dcp->hdmi_hpd) {
 		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 		if (!connected) {
+			dcp_hdmi_off_hold_end(dcp);
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
 			/* The unplug timer may have found this CRTC still driving HDMI. */
@@ -17752,7 +17759,7 @@ static void dcp_hib_quiesce_ext(struct apple_dcp *dcp)
 		/* The replaced array is retained, as for dcp_modes_replace(). */
 		spin_lock_irqsave(&dcp->metadata.lock, flags);
 		dcp->modes = NULL;
-		dcp->nr_modes = 0;
+		WRITE_ONCE(dcp->nr_modes, 0);
 		spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	}
 

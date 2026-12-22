@@ -4588,7 +4588,7 @@ void dcp_modes_adopt(struct apple_dcp *dcp, struct apple_connector *connector,
 	/* The replaced array is retained, as for dcp_modes_replace(). */
 	spin_lock_irqsave(&dcp->metadata.lock, flags);
 	dcp->modes = modes;
-	dcp->nr_modes = count;
+	WRITE_ONCE(dcp->nr_modes, count);
 	dcp->nr_notch_twins = dcp_notch_twin_count(modes, count);
 	spin_unlock_irqrestore(&dcp->metadata.lock, flags);
 	dcp->modes_admitted = true;
@@ -4720,7 +4720,7 @@ int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *ctx,
 		if (modes[i].automatic_rgb8_quirk)
 			modes[i].automatic_catalog_sequence = dcp->rate_proof.catalog_sequence;
 	dcp->modes = modes;
-	dcp->nr_modes = nr_modes;
+	WRITE_ONCE(dcp->nr_modes, nr_modes);
 	dcp->nr_notch_twins = dcp_notch_twin_count(modes, nr_modes);
 	if (panel_rows)
 		WRITE_ONCE(dcp->notch_panel_rows, panel_rows);
@@ -4862,7 +4862,7 @@ void dcp_modes_release(void *data)
 	dcp->modes_admitted = false;
 	kfree(dcp->modes);
 	dcp->modes = NULL;
-	dcp->nr_modes = 0;
+	WRITE_ONCE(dcp->nr_modes, 0);
 	dcp->nr_notch_twins = 0;
 }
 /* Under mode_config.mutex, in get_modes: the identity of the EDID being published. */

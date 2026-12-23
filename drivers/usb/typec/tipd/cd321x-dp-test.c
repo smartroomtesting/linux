@@ -237,6 +237,55 @@ static void cd321x_dp_irq_hpd_sources_test(struct kunit *test)
 						   0, DP_STATUS_IRQ_HPD));
 }
 
+/*
+ * Sticky HPD_IRQ detects repeated attentions on DATA_STATUS_UPDATE for
+ * typec-routes sink-IRQ forwarding, without retriggering OOB retrain.
+ */
+static void cd321x_dp_irq_hpd_sticky_repeat_test(struct kunit *test)
+{
+	u32 hpd = DP_D | HPD, irq = hpd | CD321X_DATA_STATUS_HPD_IRQ;
+	u32 rx_hpd = DP_STATUS_HPD_STATE;
+	u32 rx_irq = rx_hpd | DP_STATUS_IRQ_HPD;
+
+	/* Rising-edge helper stays false on sticky repeats (no OOB retrain). */
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_irq_hpd(false, irq, irq, rx_hpd, rx_hpd));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_irq_hpd(false, irq, irq, rx_irq, rx_irq));
+
+	/* Repeated DATA_STATUS_UPDATE with unchanged sticky HPD_IRQ triggers. */
+	KUNIT_EXPECT_TRUE(test,
+			  cd321x_dp_sticky_irq_hpd(false, irq, irq, rx_hpd, rx_hpd, true));
+	KUNIT_EXPECT_TRUE(test,
+			  cd321x_dp_sticky_irq_hpd(false, irq, irq, rx_irq, rx_irq, true));
+	/* Pending sticky flag survives until HPD drops or mux delivers it. */
+	KUNIT_EXPECT_TRUE(test,
+			  cd321x_dp_sticky_irq_hpd(true, irq, irq, rx_hpd, rx_hpd, false));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sticky_irq_hpd(true, irq, DP_D, rx_hpd, rx_hpd, false));
+	/* Revalidation or non-DATA_STATUS_UPDATE reads must not retrigger. */
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sticky_irq_hpd(false, irq, irq, rx_hpd, rx_hpd, false));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sticky_irq_hpd(false, irq, irq, rx_irq, rx_irq, false));
+	/* Unrelated DATA_STATUS or status_rx changes must not retrigger. */
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sticky_irq_hpd(false, irq,
+						    irq | TPS_DATA_STATUS_USB_DATA_ROLE,
+						    rx_hpd, rx_hpd, true));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sticky_irq_hpd(false, irq, irq, rx_irq, rx_hpd, true));
+	/* No DP connection or HPD low must not trigger. */
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sticky_irq_hpd(false, HPD | CD321X_DATA_STATUS_HPD_IRQ,
+						    HPD | CD321X_DATA_STATUS_HPD_IRQ,
+						    0, 0, true));
+	KUNIT_EXPECT_FALSE(test,
+			   cd321x_dp_sticky_irq_hpd(false, DP_D | CD321X_DATA_STATUS_HPD_IRQ,
+						    DP_D | CD321X_DATA_STATUS_HPD_IRQ,
+						    rx_irq, rx_irq, true));
+}
+
 /* A pending attention survives later interrupts until HPD drops. */
 static void cd321x_dp_irq_hpd_pending_test(struct kunit *test)
 {
@@ -360,6 +409,7 @@ static struct kunit_case cd321x_dp_cases[] = {
 	KUNIT_CASE(cd321x_dp_hpd_bounce_reconnects_test),
 	KUNIT_CASE(cd321x_dp_irq_hpd_retrains_test),
 	KUNIT_CASE(cd321x_dp_irq_hpd_sources_test),
+	KUNIT_CASE(cd321x_dp_irq_hpd_sticky_repeat_test),
 	KUNIT_CASE(cd321x_dp_irq_hpd_pending_test),
 	KUNIT_CASE(cd321x_dp_hpd_rise_connects_test),
 	KUNIT_CASE(cd321x_dp_bounce_with_lane_change_test),
@@ -384,7 +434,7 @@ struct cd321x_dp_port {
 	struct cd321x_pm_state pm;
 	u32 status, data_status, rx;
 	u32 status_changed, data_changed;
-	bool irq_hpd, route_active, sink_reported;
+	bool irq_hpd, sticky_irq_hpd, route_active, sink_reported;
 	char log[16];
 };
 
@@ -398,14 +448,25 @@ static void port_notify(struct cd321x_dp_port *p, char event)
 }
 
 /* An interrupt that reads @status, @data_status and the DP status @rx. */
-static void port_irq(struct cd321x_dp_port *p, u32 status, u32 data_status, u32 rx)
+static void port_irq_event(struct cd321x_dp_port *p, u32 status,
+			   u32 data_status, u32 rx, bool data_status_event)
 {
-	p->irq_hpd = cd321x_dp_irq_hpd(p->irq_hpd, p->data_status, data_status, p->rx, rx);
+	p->irq_hpd = cd321x_dp_irq_hpd(p->irq_hpd, p->data_status,
+				       data_status, p->rx, rx);
+	p->sticky_irq_hpd = cd321x_dp_sticky_irq_hpd(p->sticky_irq_hpd,
+						     p->data_status,
+						     data_status, p->rx, rx,
+						     data_status_event);
 	p->status_changed |= p->status ^ status;
 	p->data_changed |= p->data_status ^ data_status;
 	p->status = status;
 	p->data_status = data_status;
 	p->rx = rx;
+}
+
+static void port_irq(struct cd321x_dp_port *p, u32 status, u32 data_status, u32 rx)
+{
+	port_irq_event(p, status, data_status, rx, false);
 }
 
 /* A debounced update whose mux update returns @ret. */
@@ -625,6 +686,46 @@ static void cd321x_dp_seq_irq_hpd_then_unplug_test(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, p.log, "DC");
 }
 
+/*
+ * Repeated IRQ_HPD with sticky DATA_STATUS_HPD_IRQ flags sticky sink-IRQ
+ * forwarding for typec-routes without triggering OOB retrain loops.
+ */
+static void cd321x_dp_seq_sticky_irq_hpd_repeat_test(struct kunit *test)
+{
+	struct cd321x_dp_port p;
+	u32 sticky = DP_D | HPD | CD321X_DATA_STATUS_HPD_IRQ;
+
+	port_docked(test, &p);
+	/* First attention latches sticky HPD_IRQ as a rising edge. */
+	port_irq_event(&p, PLUG, sticky, HPD_RX | DP_STATUS_IRQ_HPD, true);
+	KUNIT_EXPECT_FALSE(test, p.sticky_irq_hpd);
+	port_update(&p, 0);
+	KUNIT_EXPECT_STREQ(test, p.log, "CU");
+
+	/* Second attention flags sticky sink-IRQ replay, not OOB retrain. */
+	memset(p.log, 0, sizeof(p.log));
+	port_irq_event(&p, PLUG, sticky, HPD_RX | DP_STATUS_IRQ_HPD, true);
+	KUNIT_EXPECT_TRUE(test, p.sticky_irq_hpd);
+	p.sticky_irq_hpd = false;
+	port_update(&p, 0);
+	KUNIT_EXPECT_STREQ(test, p.log, "C");
+
+	/* Unrelated DATA_STATUS bit change does not flag sticky sink-IRQ. */
+	memset(p.log, 0, sizeof(p.log));
+	port_irq_event(&p, PLUG, sticky | TPS_DATA_STATUS_USB_DATA_ROLE,
+		       HPD_RX | DP_STATUS_IRQ_HPD, true);
+	KUNIT_EXPECT_FALSE(test, p.sticky_irq_hpd);
+	port_update(&p, 0);
+	KUNIT_EXPECT_STREQ(test, p.log, "C");
+
+	/* Revalidation reread without DATA_STATUS_UPDATE does not trigger. */
+	memset(p.log, 0, sizeof(p.log));
+	port_reread(test, &p);
+	KUNIT_EXPECT_FALSE(test, p.sticky_irq_hpd);
+	port_update(&p, 0);
+	KUNIT_EXPECT_STREQ(test, p.log, "C");
+}
+
 static struct kunit_case cd321x_dp_seq_cases[] = {
 	KUNIT_CASE(cd321x_dp_seq_typec_replug_test),
 	KUNIT_CASE(cd321x_dp_seq_downstream_replug_test),
@@ -636,6 +737,7 @@ static struct kunit_case cd321x_dp_seq_cases[] = {
 	KUNIT_CASE(cd321x_dp_seq_pin_change_with_bounce_test),
 	KUNIT_CASE(cd321x_dp_seq_bounce_after_eagain_test),
 	KUNIT_CASE(cd321x_dp_seq_irq_hpd_then_unplug_test),
+	KUNIT_CASE(cd321x_dp_seq_sticky_irq_hpd_repeat_test),
 	{}
 };
 

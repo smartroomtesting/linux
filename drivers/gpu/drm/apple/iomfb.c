@@ -3484,7 +3484,11 @@ void dcp_retrain_oob(struct apple_connector *connector)
 	 * stream without changing its HPD state.  Invalidate the IOMFB mode and
 	 * use the normal hotplug worker to replay the active CRTC from process
 	 * context; sending a synthetic disconnect would tear down the connector.
+	 * Once the retrain budget is exhausted, do not invalidate a live mode
+	 * that the hotplug worker will refuse to retrain.
 	 */
+	if (dcp_hotplug_retrain_budget_stopped(dcp))
+		return;
 	dcp_mode_invalidate(&dcp->mode_state);
 	dcp_queue_hotplug(connector);
 }

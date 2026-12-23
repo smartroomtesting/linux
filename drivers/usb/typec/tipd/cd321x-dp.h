@@ -66,7 +66,7 @@ static inline bool cd321x_dp_mode_changed(u32 data_status, u32 changed)
 }
 
 /**
- * cd321x_dp_irq_hpd() - Track the sink's IRQ_HPD across interrupts
+ * cd321x_dp_irq_hpd() - Track rising sink IRQ_HPD edges across interrupts
  * @pending: an IRQ_HPD is waiting to be delivered
  * @old: DATA_STATUS read at the previous interrupt
  * @new: DATA_STATUS read at this interrupt
@@ -81,7 +81,7 @@ static inline bool cd321x_dp_mode_changed(u32 data_status, u32 changed)
  * delivered, including through updates that have to be retried.  HPD going
  * low drops it: the sink is then reported gone and connected again anyway.
  *
- * Return: whether an IRQ_HPD is pending after this interrupt.
+ * Return: whether a rising IRQ_HPD edge is pending after this interrupt.
  */
 static inline bool cd321x_dp_irq_hpd(bool pending, u32 old, u32 new,
 				     u32 old_rx, u32 new_rx)
@@ -91,6 +91,44 @@ static inline bool cd321x_dp_irq_hpd(bool pending, u32 old, u32 new,
 
 	return pending || (~old & new & CD321X_DATA_STATUS_HPD_IRQ) ||
 	       (~old_rx & new_rx & DP_STATUS_IRQ_HPD);
+}
+
+/**
+ * cd321x_dp_sticky_irq_hpd() - Track repeated CD321x attentions under sticky HPD_IRQ
+ * @pending: a repeated sticky sink IRQ is waiting to be forwarded to the mux
+ * @old: DATA_STATUS read at the previous interrupt
+ * @new: DATA_STATUS read at this interrupt
+ * @old_rx: DisplayPort status last received from the partner, as of @old
+ * @new_rx: the same, as of @new
+ * @data_status_event: this sample came from a DATA_STATUS_UPDATE interrupt
+ *	without a plug transition on a controller without DP_SID_UPDATE
+ *
+ * On Apple CD321x, once HPD_IRQ has latched sticky while HPD_LEVEL stays high,
+ * a subsequent sink attention raises DATA_STATUS_UPDATE with identical
+ * DATA_STATUS and DP status_rx. Track that separately from cd321x_dp_irq_hpd()
+ * so typec-routes display fabrics forward only DP_STATUS_IRQ_HPD to firmware
+ * (which checks DPCD link status without unconditionally tearing down a live
+ * stream), while legacy OOB retrain notifications never fire on sticky repeats.
+ *
+ * Return: whether a repeated sticky sink IRQ is pending after this interrupt.
+ */
+static inline bool cd321x_dp_sticky_irq_hpd(bool pending, u32 old, u32 new,
+					    u32 old_rx, u32 new_rx,
+					    bool data_status_event)
+{
+	if (!(new & CD321X_DATA_STATUS_HPD_LEVEL) ||
+	    !(new & TPS_DATA_STATUS_DP_CONNECTION))
+		return false;
+
+	if (pending)
+		return true;
+
+	if (!data_status_event)
+		return false;
+
+	return old == new && old_rx == new_rx &&
+	       ((new & CD321X_DATA_STATUS_HPD_IRQ) ||
+		(new_rx & DP_STATUS_IRQ_HPD));
 }
 
 /*

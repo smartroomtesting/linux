@@ -1010,7 +1010,7 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		struct typec_displayport_data dp_data;
 		enum cd321x_dp_send send;
 		unsigned long mode;
-		bool hpd_pulse;
+		bool hpd_pulse, irq_replay, sticky_only;
 
 		switch (TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT(st->data_status)) {
 		case TPS_DATA_STATUS_DP_SPEC_PIN_ASSIGNMENT_A:
@@ -1061,9 +1061,27 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 			    (dp_data.status & DP_STATUS_HPD_STATE) &&
 			    (cd321x->dp_status & DP_STATUS_HPD_STATE);
 
+		irq_replay = !cd321x_uses_dp_sid(tps) &&
+			     !cd321x->connector_fwnode &&
+			     cd321x->display_route_active && !hpd_pulse &&
+			     (dp_data.status & DP_STATUS_HPD_STATE) &&
+			     (cd321x->dp_sticky_irq_hpd ||
+			      (cd321x->dp_irq_hpd &&
+			       !(dp_data.status & DP_STATUS_IRQ_HPD)));
+		if (irq_replay)
+			dp_data.status |= DP_STATUS_IRQ_HPD;
+
+		sticky_only = irq_replay && cd321x->state_valid &&
+			      old_state.alt == cd321x->port_altmode_dp &&
+			      old_state.mode == mode &&
+			      cd321x->dp_conf == dp_data.conf &&
+			      (cd321x->dp_status & DP_STATUS_HPD_STATE) &&
+			      cd321x->dp_sticky_irq_hpd && !cd321x->dp_irq_hpd;
+
 		if (cd321x->state_valid && cd321x->state.alt == cd321x->port_altmode_dp &&
 		    cd321x->state.mode == mode && cd321x->dp_conf == dp_data.conf)
-			send = cd321x_dp_send(cd321x->dp_status, dp_data.status, hpd_pulse);
+			send = irq_replay ? CD321X_DP_SEND :
+			       cd321x_dp_send(cd321x->dp_status, dp_data.status, hpd_pulse);
 		else
 			send = hpd_pulse ? CD321X_DP_SEND_EDGE : CD321X_DP_SEND;
 		if (send == CD321X_DP_SEND_NONE)
@@ -1090,13 +1108,57 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 				goto out;
 			}
 			cd321x->dp_status = edge.status;
+		} else if (irq_replay && cd321x->state_valid &&
+			   old_state.alt == cd321x->port_altmode_dp &&
+			   (cd321x->dp_status & DP_STATUS_IRQ_HPD)) {
+			struct typec_displayport_data clear = {
+				.status = dp_data.status & ~DP_STATUS_IRQ_HPD,
+				.conf = dp_data.conf,
+			};
+
+			/*
+			 * Clear only IRQ_HPD on the fabric's applied state
+			 * while keeping HPD high, then deliver the attention so
+			 * firmware checks sink DPCD without dropping the link.
+			 */
+			cd321x->state.data = &clear;
+			ret = cd321x_mux_set(cd321x, held);
+			cd321x->state.data = &dp_data;
+			if (ret) {
+				if (sticky_only)
+					goto sticky_fail;
+				*display_busy = cd321x_display_taken(ret);
+				goto out;
+			}
+			cd321x->dp_status = clear.status;
 		}
 		ret = cd321x_mux_set(cd321x, held);
+		if (ret && sticky_only)
+			goto sticky_fail;
 		*display_busy = cd321x_display_taken(ret);
 		if (!ret) {
 			cd321x->dp_status = dp_data.status;
 			cd321x->dp_conf = dp_data.conf;
+			cd321x->dp_sticky_irq_hpd = false;
 		}
+		goto out;
+
+sticky_fail:
+		/*
+		 * A failed sticky IRQ_HPD forward (e.g. DPTX recovery timeout)
+		 * must not reset the Type-C port and drop co-located USB
+		 * devices; DCP's own bounded recovery probes handle the link.
+		 */
+		dev_dbg(tps->dev,
+			"Type-C sticky IRQ_HPD forward failed (%d); keeping port up\n",
+			ret);
+		cd321x->dp_sticky_irq_hpd = false;
+		cd321x->state = old_state;
+		cd321x->state.data = NULL;
+		cd321x->state_valid = true;
+		*display_busy = false;
+		*held = false;
+		return 0;
 	} else {
 		if (cd321x->state_valid && !cd321x->state.alt &&
 		    cd321x->state.mode == TYPEC_STATE_USB)
@@ -1129,6 +1191,7 @@ out:
 	} else if (cd321x->state.alt != cd321x->port_altmode_dp) {
 		cd321x->dp_status = 0;
 		cd321x->dp_conf = 0;
+		cd321x->dp_sticky_irq_hpd = false;
 	}
 
 	return ret;
@@ -1686,12 +1749,21 @@ retry:
 
 static void cd321x_queue_status(struct cd321x *cd321x)
 {
+	u32 old_rx = le32_to_cpu(cd321x->update_status.dp_sid_status.status_rx);
+	u32 new_rx = le32_to_cpu(cd321x->dp_sid_status.status_rx);
+	bool data_status_event = cd321x->data_status_irq;
+
+	cd321x->data_status_irq = false;
 	cd321x->dp_irq_hpd =
 		cd321x_dp_irq_hpd(cd321x->dp_irq_hpd,
 				  cd321x->update_status.data_status,
 				  cd321x->tps.data_status,
-				  le32_to_cpu(cd321x->update_status.dp_sid_status.status_rx),
-				  le32_to_cpu(cd321x->dp_sid_status.status_rx));
+				  old_rx, new_rx);
+	cd321x->dp_sticky_irq_hpd =
+		cd321x_dp_sticky_irq_hpd(cd321x->dp_sticky_irq_hpd,
+					 cd321x->update_status.data_status,
+					 cd321x->tps.data_status,
+					 old_rx, new_rx, data_status_event);
 	cd321x->update_status.status_changed |= cd321x->update_status.status ^ cd321x->tps.status;
 	cd321x->update_status.data_status_changed |=
 		cd321x->update_status.data_status ^ cd321x->tps.data_status;
@@ -2574,8 +2646,11 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (event & cd321x_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)
 		cd321x_dp_sid_event(container_of(tps, struct cd321x, tps));
 
-	/* Can be called uncondtionally since it will check for any changes itself */
+	/* Can be called unconditionally since it will check for any changes itself */
+	cd321x->data_status_irq = !cd321x_uses_dp_sid(tps) && !plug &&
+				  (event & APPLE_CD_REG_INT_DATA_STATUS_UPDATE);
 	cd321x_connect(tps, status);
+	cd321x->data_status_irq = false;
 	goto err_unlock;
 
 err_lost:

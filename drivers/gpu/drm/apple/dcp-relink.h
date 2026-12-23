@@ -155,6 +155,25 @@ static inline bool dcp_relink_drop_schedule(struct dcp_relink_state *s,
 }
 
 /*
+ * Mark an attached sink as dropped for @generation when a failed park or link
+ * fault leaves its connector disconnected while cable HPD stays high, and arm
+ * the bounded auto-probe sequence once per generation.
+ */
+static inline bool dcp_relink_mark_dropped(struct dcp_relink_state *s,
+					   u64 generation, unsigned long now,
+					   unsigned int *delay_ms)
+{
+	if (!s->enabled || s->active || s->probing)
+		return false;
+	dcp_relink_sync(s, generation);
+	if (s->dropped)
+		return false;
+	s->dropped = true;
+	s->drop_probes = 0;
+	return dcp_relink_drop_schedule(s, generation, now, delay_ms);
+}
+
+/*
  * Forced DRM detect probe for a sink that DCP dropped while HPD stayed high.
  * Rate-limited so repeated connector polls do not hammer DCP.
  */

@@ -4777,6 +4777,7 @@ struct dcp_typec_follow_slot {
 	u64 generation;
 	u64 attachment_generation;
 	bool was_active;
+	bool was_crtc_off;
 	bool restored;
 	/* a tunnel's DP IN and Thunderbolt binding, carried along */
 	bool tunnel;
@@ -5056,6 +5057,7 @@ static int dcp_follow_prepare(void *data, unsigned int index)
 		struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(ctx->state, crtc);
 
 		slot->was_active = old && old->active;
+		slot->was_crtc_off = READ_ONCE(slot->from->dcp->typec_crtc_off);
 	}
 	slot->modes = dcp_modes_dup(slot->from->dcp, slot->connector,
 				    &slot->nr_modes, &slot->generation);
@@ -5286,13 +5288,31 @@ static int dcp_typec_follow_move(struct dcp_typec_follow *follow,
 	}
 	for (i = 0; i < count; i++) {
 		struct dcp_typec_follow_slot *slot = &ctx.slots[i];
+		struct apple_dcp *restored;
+		int error;
 
-		if (slot->restored && slot->was_active) {
-			int error = dcp_dptx_connect(slot->from->dcp, 0);
-
-			if (error)
-				dev_err(slot->from->dcp->dev,
-					"restored route link could not reconnect: %d\n", error);
+		if (!slot->restored)
+			continue;
+		restored = slot->from->dcp;
+		if (slot->was_crtc_off && !slot->was_active) {
+			scoped_guard(mutex, &restored->hpd_mutex)
+				restored->typec_follow_start = false;
+			continue;
+		}
+		if (!READ_ONCE(restored->typec_cable_connected))
+			continue;
+		scoped_guard(mutex, &restored->hpd_mutex) {
+			restored->typec_follow_start = false;
+			WRITE_ONCE(restored->typec_crtc_off, false);
+		}
+		error = dcp_dptx_connect(restored, 0);
+		if (error) {
+			dev_err(restored->dev,
+				"restored route link could not reconnect: %d\n",
+				error);
+			if (error != -ESHUTDOWN && error != -ENODEV)
+				dcp_queue_typec_reconnect(restored,
+							  msecs_to_jiffies(1000));
 		}
 	}
 	if (!ret && count == 1) {

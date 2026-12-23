@@ -5725,9 +5725,12 @@ out_unlock:
  */
 int dcp_dptx_park(struct apple_dcp *dcp)
 {
-	int ret;
+	bool prev_crtc_off;
+	bool port0_touched = false, port1_touched = false;
+	int ret = 0;
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
+		prev_crtc_off = READ_ONCE(dcp->typec_crtc_off);
 		WRITE_ONCE(dcp->typec_crtc_off, true);
 		dcp->typec_generation++;
 	}
@@ -5740,22 +5743,56 @@ int dcp_dptx_park(struct apple_dcp *dcp)
 	if (READ_ONCE(dcp->split.active) &&
 	    dptx_service_available(&dcp->dptxport[1]) &&
 	    dcp->dptxport[1].connected) {
+		port1_touched = true;
 		ret = dptxport_set_hpd(dcp->dptxport[1].service, false);
 		if (ret)
-			return ret;
+			goto err_restore;
 		ret = dcp_dptx_disconnect(dcp, 1);
 		if (ret)
-			return ret;
+			goto err_restore;
 	}
 	if (dptx_service_available(&dcp->dptxport[0]) && dcp->dptxport[0].connected) {
+		port0_touched = true;
 		ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
 		if (ret) {
 			dev_warn(dcp->dev, "failed to deassert Type-C DPTX HPD: %d\n", ret);
-			return ret;
+			goto err_restore;
 		}
-		return dcp_dptx_disconnect(dcp, 0);
+		ret = dcp_dptx_disconnect(dcp, 0);
+		if (ret)
+			goto err_restore;
 	}
 	return 0;
+
+err_restore:
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		WRITE_ONCE(dcp->typec_crtc_off, prev_crtc_off);
+		/*
+		 * A failed HPD deassert or disconnect leaves firmware link
+		 * state unknown, and typec_crtc_off may have masked an unplug
+		 * callback. Mark touched ports disconnected with a release
+		 * owed so the reconnect worker performs a clean release,
+		 * reconnect, and split-tile restore regardless of either
+		 * connected flag.
+		 */
+		if (port0_touched && dcp->dptxport[0].connected) {
+			dcp->dptxport[0].connected = false;
+			dcp->dptxport[0].release_owed = true;
+		}
+		if (port1_touched && dcp->dptxport[1].connected) {
+			dcp->dptxport[1].connected = false;
+			dcp->dptxport[1].release_owed = true;
+		}
+		if (!prev_crtc_off && dcp->typec_cable_connected &&
+		    ret != -ESHUTDOWN && ret != -ENODEV)
+			dcp_queue_typec_reconnect_locked(dcp,
+							 DPTX_RECONNECT_DELAY);
+	}
+	if (port0_touched)
+		dcp_mode_invalidate(&dcp->mode_state);
+	else if (!prev_crtc_off && dcp->avep && READ_ONCE(dcp->mode_state.valid))
+		av_service_connect(dcp);
+	return ret;
 }
 
 bool dcp_fw_compat_is_12_x(struct platform_device *pdev)

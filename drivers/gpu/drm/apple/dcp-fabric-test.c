@@ -2894,6 +2894,34 @@ static void relink_dropped_clear_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_relink_probe(&s, 6, relink_ms(t, 120000)));
 }
 
+static void relink_mark_dropped_test(struct kunit *test)
+{
+	unsigned long t = 100000;
+	struct dcp_relink_state s;
+	unsigned int delay = 0;
+
+	relink_fresh(&s, 8, t);
+	/* Failed park advances generation and arms the first auto-probe once. */
+	KUNIT_EXPECT_TRUE(test, dcp_relink_mark_dropped(&s, 9, t, &delay));
+	KUNIT_EXPECT_EQ(test, delay, (unsigned int)DCP_RELINK_DROP_DELAY_MS);
+	KUNIT_EXPECT_TRUE(test, s.dropped);
+	KUNIT_EXPECT_TRUE(test, s.probing);
+	KUNIT_EXPECT_EQ(test, s.drop_probes, 1U);
+
+	/* Repeated fault on the same generation does not reset probe budget. */
+	KUNIT_EXPECT_FALSE(test, dcp_relink_mark_dropped(&s, 9, relink_ms(t, 500), &delay));
+	KUNIT_EXPECT_TRUE(test, dcp_relink_probe_end(&s, relink_ms(t, 2000), &delay));
+	KUNIT_EXPECT_EQ(test, delay, (unsigned int)(DCP_RELINK_DROP_DELAY_MS << 1));
+	KUNIT_EXPECT_TRUE(test, dcp_relink_probe_end(&s, relink_ms(t, 6000), &delay));
+	KUNIT_EXPECT_EQ(test, delay, (unsigned int)(DCP_RELINK_DROP_DELAY_MS << 2));
+	KUNIT_EXPECT_FALSE(test, dcp_relink_probe_end(&s, relink_ms(t, 14000), &delay));
+	KUNIT_EXPECT_FALSE(test, dcp_relink_mark_dropped(&s, 9, relink_ms(t, 15000), &delay));
+
+	/* A newer generation starts fresh. */
+	KUNIT_EXPECT_TRUE(test, dcp_relink_mark_dropped(&s, 10, relink_ms(t, 16000), &delay));
+	KUNIT_EXPECT_EQ(test, delay, (unsigned int)DCP_RELINK_DROP_DELAY_MS);
+}
+
 /* Stand-ins for the HDMI and Type-C connectors; only their identity counts. */
 static char hdmi_sink_obj, typec_sink_obj;
 #define HDMI_SINK ((struct apple_connector *)&hdmi_sink_obj)
@@ -3917,6 +3945,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(relink_dropped_forced_probe_test),
 	KUNIT_CASE(relink_dropped_cancel_test),
 	KUNIT_CASE(relink_dropped_clear_test),
+	KUNIT_CASE(relink_mark_dropped_test),
 	KUNIT_CASE(hdmi_blink_replug_test),
 	KUNIT_CASE(hdmi_blink_unplug_test),
 	KUNIT_CASE(hdmi_blink_window_test),

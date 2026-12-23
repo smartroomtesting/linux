@@ -494,7 +494,7 @@ dcp_fabric_follow(const struct dcp_fabric_route *from,
 		return DCP_FABRIC_FOLLOW_REFUSE;
 	pipeline = to->pipeline;
 	if (!pipeline->bound || pipeline->fixed_busy || pipeline->terminal ||
-	    !pipeline->services_ready)
+	    !pipeline->services_ready || from->pipeline->busy || pipeline->busy)
 		return DCP_FABRIC_FOLLOW_REFUSE;
 	if (!holder)
 		return pipeline->owned || pipeline->fixed_recent ? DCP_FABRIC_FOLLOW_REFUSE :

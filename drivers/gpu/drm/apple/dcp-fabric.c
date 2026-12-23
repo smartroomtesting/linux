@@ -480,14 +480,16 @@ static u32 dcp_typec_owner_mask(struct apple_dcp_typec_route *route,
 {
 	struct apple_dcp_typec_port *port = route->port;
 	u32 owner = drm_crtc_mask(&route->dcp->crtc->base);
+	bool primary_ordered = tunnel && connector == port->connector &&
+			       port->secondary_connector &&
+			       dcp_typec_ordered_dual_stream();
+	u32 secondary = port->secondary_connector ?
+			port->secondary_connector->candidate_crtcs : 0;
 
-	if (!dcp_typec_follows_crtc(route->dcp))
-		return owner;
-	if (tunnel && connector == port->connector && port->secondary_connector &&
-	    dcp_typec_ordered_dual_stream())
-		return dcp_fabric_primary_tunnel_mask(connector->candidate_crtcs, owner,
-						      port->secondary_connector->candidate_crtcs);
-	return connector->candidate_crtcs;
+	return dcp_fabric_owner_crtc_mask(dcp_typec_follows_crtc(route->dcp),
+					  tunnel, primary_ordered,
+					  connector->candidate_crtcs, owner,
+					  secondary);
 }
 
 static void dcp_typec_publish_owner(struct apple_dcp_typec_route *route,
@@ -2046,6 +2048,7 @@ static void dcp_fabric_snapshot_port(struct apple_dcp_typec_port *port,
 				  dcp_typec_safe_held(dcp);
 		pipeline->tunnel_held = dcp_typec_tunnel_held(dcp);
 		pipeline->presence = dcp_hdmi_presence(dcp);
+		pipeline->busy = false;
 		pipeline->services_ready = tunnel ? dcp_tb_services_ready(dcp) :
 						    !iomfb_m4_ext_failed(dcp);
 		pipeline->external = dcp->external;
@@ -4903,6 +4906,42 @@ bool dcp_typec_follow_holder_off(struct drm_atomic_commit *state,
 	return crtc_state && !crtc_state->active;
 }
 
+static bool dcp_typec_pipeline_follow_busy(struct apple_dcp *dcp,
+					   struct apple_connector *connector)
+{
+	unsigned long flags;
+	bool busy;
+
+	if (READ_ONCE(dcp->mode_state.changing) ||
+	    READ_ONCE(dcp->typec_enable_pending) ||
+	    dcp_crtc_needs_route_start(dcp) ||
+	    READ_ONCE(dcp->typec_follow_retiring))
+		return true;
+	if (work_busy(&dcp->typec_reconnect_wq.work) ||
+	    work_busy(&dcp->typec_relink_wq.work) ||
+	    work_busy(&dcp->typec_dropped_wq.work))
+		return true;
+	/*
+	 * A cable-connected pipeline whose CRTC is not parked yet reports its
+	 * connector disconnected is mid-bringup only while relink/probe work
+	 * is active or within the initial link-up window. Once a sink settles
+	 * in standby (dropped with no probe active, or past the window), allow
+	 * follow moves again instead of blocking indefinitely.
+	 */
+	spin_lock_irqsave(&dcp->relink_lock, flags);
+	busy = dcp->relink.active || dcp->relink.probing;
+	if (!busy && READ_ONCE(dcp->typec_cable_connected) &&
+	    !READ_ONCE(dcp->typec_crtc_off) &&
+	    (!connector || !READ_ONCE(connector->connected)) &&
+	    !dcp->relink.dropped && dcp->relink.linked &&
+	    time_before(jiffies,
+			dcp->relink.linked +
+			msecs_to_jiffies(DCP_RELINK_LINKUP_MS)))
+		busy = true;
+	spin_unlock_irqrestore(&dcp->relink_lock, flags);
+	return busy;
+}
+
 /* May @connector's route follow @crtc to @dcp's pipeline, and how? */
 static int dcp_typec_follow_decide(struct apple_dcp *dcp, struct drm_crtc *crtc,
 				   struct drm_atomic_commit *state,
@@ -4955,15 +4994,25 @@ static int dcp_typec_follow_decide(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		dcp_fabric_snapshot_port(other, holder->tunnel);
 	}
 	dcp_fabric_snapshot_port(port, from->tunnel);
+	from->core.pipeline->busy = dcp_typec_pipeline_follow_busy(from->dcp,
+								   connector);
 	/* Follow-only reservation; arrival allocation retains its existing policy. */
-	if (to)
+	if (to) {
 		to->core.pipeline->fixed_recent = dcp->hdmi_hpd && dcp->fixed_phy &&
 			READ_ONCE(dcp->hdmi_edge_seen) &&
 			time_before(jiffies, READ_ONCE(dcp->hdmi_edge_jiffies) +
 				    msecs_to_jiffies(DCP_HDMI_HOLD_MS));
+		to->core.pipeline->busy = holder ?
+			dcp_typec_pipeline_follow_busy(holder->dcp,
+						       other->connector) :
+			false;
+	}
 	follow->action = dcp_fabric_follow(&from->core, to ? &to->core : NULL,
 					   holder ? &holder->core : NULL,
 					   back ? &back->core : NULL, off, &policy);
+	if (follow->action == DCP_FABRIC_FOLLOW_REFUSE &&
+	    (from->core.pipeline->busy || (to && to->core.pipeline->busy)))
+		return -EBUSY;
 	/* A tunnel's DP IN must reach the pipeline it is given. */
 	if (follow->action == DCP_FABRIC_FOLLOW_REFUSE ||
 	    (from->tunnel && !dcp_typec_tunnel_ctl(to, from->tunnel_dpin)) ||
@@ -5388,9 +5437,11 @@ static void dcp_follow_fail_commit(struct drm_crtc *crtc, struct drm_atomic_comm
 		if (conn_state->crtc != crtc || !connector->port_encoder || !pdev)
 			continue;
 		source = platform_get_drvdata(pdev);
-		if (source->crtc && dcp_typec_follows_crtc(source))
+		if (source->crtc && dcp_typec_follows_crtc(source)) {
 			to_apple_atomic_state(state)->failed_routes |=
 				drm_crtc_mask(&source->crtc->base);
+			dcp_route_failure_notify(connector);
+		}
 	}
 }
 

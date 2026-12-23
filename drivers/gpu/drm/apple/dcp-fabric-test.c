@@ -625,6 +625,71 @@ static void fabric_dock_primary_mask_test(struct kunit *test)
 			candidates);
 }
 
+static void fabric_owner_crtc_mask_test(struct kunit *test)
+{
+	u32 candidates = GENMASK(3, 1);
+
+	/* Routed direct displays stay pinned to their owner CRTC even when follow-capable. */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_owner_crtc_mask(true, false, false, candidates, BIT(2), 0),
+			(u32)BIT(2));
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_owner_crtc_mask(false, false, false, candidates, BIT(2), 0),
+			(u32)BIT(2));
+	/* Non-follow tunnels also narrow to owner. */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_owner_crtc_mask(false, true, false, candidates, BIT(2), 0),
+			(u32)BIT(2));
+	/* Follow-capable tunnels preserve candidate and ordered-primary masks. */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_owner_crtc_mask(true, true, false, candidates, BIT(2), 0),
+			candidates);
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_owner_crtc_mask(true, true, true, GENMASK(4, 1), BIT(4), BIT(1)),
+			(u32)GENMASK(4, 2));
+}
+
+static void fabric_follow_busy_test(struct kunit *test)
+{
+	struct fabric_fixture f;
+
+	fabric_init(&f, true);
+	f.pipeline[0].owned = true;
+	f.pipeline[1].owned = true;
+
+	/* A holder pipeline mid-bringup/teardown cannot be swapped out. */
+	f.pipeline[0].busy = true;
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_follow(&f.route[0][1], &f.route[0][0],
+					  &f.route[1][0], &f.route[1][1], true, &f.policy),
+			DCP_FABRIC_FOLLOW_REFUSE);
+	f.pipeline[0].busy = false;
+
+	/* A source pipeline mid-transition cannot move or swap either. */
+	f.pipeline[1].busy = true;
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_follow(&f.route[0][1], &f.route[0][0],
+					  &f.route[1][0], &f.route[1][1], true, &f.policy),
+			DCP_FABRIC_FOLLOW_REFUSE);
+	f.pipeline[0].owned = false;
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_follow(&f.route[0][1], &f.route[0][0],
+					  NULL, NULL, false, &f.policy),
+			DCP_FABRIC_FOLLOW_REFUSE);
+	f.pipeline[1].busy = false;
+
+	/* Once settled, both move and swap remain available. */
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_follow(&f.route[0][1], &f.route[0][0],
+					  NULL, NULL, false, &f.policy),
+			DCP_FABRIC_FOLLOW_MOVE);
+	f.pipeline[0].owned = true;
+	KUNIT_EXPECT_EQ(test,
+			dcp_fabric_follow(&f.route[0][1], &f.route[0][0],
+					  &f.route[1][0], &f.route[1][1], true, &f.policy),
+			DCP_FABRIC_FOLLOW_SWAP);
+}
+
 static void fabric_follow_test(struct kunit *test)
 {
 	struct fabric_fixture f;
@@ -3884,7 +3949,9 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_deactivate_failure_test),
 	KUNIT_CASE(fabric_unbound_and_mask_test),
 	KUNIT_CASE(fabric_dock_primary_mask_test),
+	KUNIT_CASE(fabric_owner_crtc_mask_test),
 	KUNIT_CASE(fabric_follow_test),
+	KUNIT_CASE(fabric_follow_busy_test),
 	KUNIT_CASE(fabric_follow_arrival_test),
 	KUNIT_CASE(fabric_follow_recent_fixed),
 	KUNIT_CASE(fabric_follow_effect_swap),

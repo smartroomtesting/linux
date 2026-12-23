@@ -56,6 +56,8 @@ struct dcp_fabric_pipeline {
 	bool services_ready;
 	bool external;
 	bool t6030_dpin;
+	/* mid-bringup, teardown, or modeset; unsafe to move or swap */
+	bool busy;
 };
 
 struct dcp_fabric_route {
@@ -242,6 +244,29 @@ static inline u32 dcp_fabric_primary_tunnel_mask(u32 candidates, u32 owner, u32 
 {
 	if (secondary && !(secondary & (secondary - 1)) && !(secondary & owner))
 		return candidates & ~secondary;
+	return candidates;
+}
+
+/*
+ * possible_crtcs of a routed Type-C connector whose pipeline is @owner.
+ * Direct routes stay narrowed to their active owner pipeline so concurrent
+ * multi-display wakes re-attach to their existing CRTCs without triggering
+ * crossbar swaps across live PHYs; unrouted ports restore the full candidate
+ * mask on deactivation, and compositors re-read possible_crtcs on hotplug
+ * after kernel-initiated re-routes (such as fixed HDMI reclaim on a hybrid
+ * pipeline). Tunnels on follow-capable pipelines keep their candidate or
+ * primary-tunnel mask.
+ */
+static inline u32 dcp_fabric_owner_crtc_mask(bool follows, bool tunnel,
+					     bool primary_ordered_tunnel,
+					     u32 candidates, u32 owner,
+					     u32 secondary)
+{
+	if (!follows || !tunnel)
+		return owner;
+	if (primary_ordered_tunnel)
+		return dcp_fabric_primary_tunnel_mask(candidates, owner,
+						      secondary);
 	return candidates;
 }
 

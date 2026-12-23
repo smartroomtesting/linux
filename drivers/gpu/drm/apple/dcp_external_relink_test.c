@@ -135,7 +135,7 @@ static void relink_test_push(struct apple_dcp *dcp, const struct dcp_method_entr
 	bool modeset = !strcmp(call->name, "dcpep_set_digital_out_mode");
 
 	if (modeset && t->fault_in_call)
-		dcp_external_link_fault(dcp);
+		dcp_external_link_fault(dcp, DPTX_APCALL_DEVICE_NOT_RESPONDING);
 	cb(dcp, modeset && t->no_reply ? NULL : &t->reply, cookie);
 }
 
@@ -413,6 +413,7 @@ static struct relink_test *relink_test_init(struct kunit *test)
 	spin_lock_init(&dcp->backlight.lock);
 	spin_lock_init(&dcp->mode_state.lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
+	INIT_WORK(&dcp->typec_link_fault_work, relink_test_noop);
 	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, relink_test_noop);
 	INIT_WORK(&dcp->vblank_wq, relink_test_noop);
 	apple_connector_backlight_init(&t->con);
@@ -911,7 +912,7 @@ static void relink_fault_after_modeset_test(struct kunit *test)
 	/* See the fault's effect before the worker it queues can run. */
 	disable_work_sync(&t->con.hotplug_wq);
 	modesets = atomic_read(&t->modesets);
-	dcp_external_link_fault(&t->dcp);
+	dcp_external_link_fault(&t->dcp, DPTX_APCALL_DEVICE_NOT_RESPONDING);
 	KUNIT_EXPECT_FALSE(test, relink_test_link_up(t));
 	KUNIT_EXPECT_TRUE(test, t->dcp.mode_state.invalidated);
 	enable_work(&t->con.hotplug_wq);
@@ -930,7 +931,7 @@ static void relink_fault_inactive_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, relink_test_commit(t, false, false), 0);
 	relink_test_settle(test, t);
 	disable_work_sync(&t->con.hotplug_wq);
-	dcp_external_link_fault(&t->dcp);
+	dcp_external_link_fault(&t->dcp, DPTX_APCALL_DEVICE_NOT_RESPONDING);
 	KUNIT_EXPECT_FALSE(test, work_pending(&t->con.hotplug_wq));
 	enable_work(&t->con.hotplug_wq);
 }
@@ -967,6 +968,136 @@ static void relink_nonzero_reply_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, relink_test_connected(t));
 }
 
+static void relink_v13_5_noop_work(struct work_struct *work)
+{
+}
+
+static void relink_v13_5_fault_probe_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp =
+		container_of(work, struct apple_dcp, typec_link_fault_work);
+
+	complete(&dcp->typec_iomfb_hpd_ready);
+}
+
+/*
+ * DCP 13.5 direct Type-C link fault: ignores transient BUSY_TIMEOUT, never
+ * acquires hpd_mutex in RX context, invalidates active modes, and offloads
+ * bounded reconnect/probe/retry recovery to typec_link_fault_work.
+ */
+static void relink_fault_v13_5_typec_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct apple_connector *con;
+	struct apple_dcp_typec_route *route;
+	struct device *dev;
+
+	dev = drm_kunit_helper_alloc_device(test);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	route = kunit_kzalloc(test, sizeof(*route), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	KUNIT_ASSERT_NOT_NULL(test, route);
+
+	dcp->dev = dev;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	dcp->active_typec_route = route;
+	dcp->connector = con;
+	dcp->typec_connector = con;
+	dcp->typec_cable_connected = true;
+	dcp->typec_work_enabled = true;
+	dcp->typec_generation = 4;
+	con->connected = true;
+	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->tb_lock);
+	spin_lock_init(&dcp->relink_lock);
+	spin_lock_init(&dcp->mode_state.lock);
+	init_completion(&dcp->typec_iomfb_hpd_ready);
+	dcp_relink_enable(&dcp->relink, true);
+	INIT_WORK(&con->hotplug_wq, relink_v13_5_noop_work);
+	INIT_WORK(&dcp->typec_link_fault_work, relink_v13_5_fault_probe_work);
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, relink_v13_5_noop_work);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, relink_v13_5_noop_work);
+	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, relink_v13_5_noop_work);
+
+	/* Transient DEVICE_BUSY_TIMEOUT must not disturb a healthy live stream. */
+	dcp->mode_state.valid = true;
+	dcp_external_link_fault(dcp, DPTX_APCALL_DEVICE_BUSY_TIMEOUT);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
+	KUNIT_EXPECT_FALSE(test, work_pending(&con->hotplug_wq));
+	KUNIT_EXPECT_FALSE(test, work_pending(&dcp->typec_link_fault_work));
+
+	/* Exhausted hotplug retrain budget protects a live stream from link faults. */
+	dcp->hotplug_retrain_stopped = true;
+	dcp->hotplug_retrain_since = jiffies;
+	dcp_external_link_fault(dcp, DPTX_APCALL_DEVICE_NOT_RESPONDING);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->mode_state.valid));
+	KUNIT_EXPECT_FALSE(test, work_pending(&con->hotplug_wq));
+	dcp->hotplug_retrain_stopped = false;
+	dcp->mode_state.valid = false;
+
+	/*
+	 * RX callback must never block on hpd_mutex (otherwise it stalls AFK
+	 * replies to an in-flight DPTX call holding hpd_mutex).
+	 */
+	mutex_lock(&dcp->hpd_mutex);
+	dcp_external_link_fault(dcp, DPTX_APCALL_DEVICE_NOT_RESPONDING);
+	KUNIT_EXPECT_GT(test,
+			wait_for_completion_timeout(&dcp->typec_iomfb_hpd_ready,
+						    msecs_to_jiffies(1000)),
+			0UL);
+	mutex_unlock(&dcp->hpd_mutex);
+	flush_work(&dcp->typec_link_fault_work);
+
+	/* Unconnected DPTX with !valid queues bounded reconnect once. */
+	dcp_typec_link_fault_work(&dcp->typec_link_fault_work);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->typec_reconnect_wq));
+	KUNIT_EXPECT_EQ(test, dcp->typec_reconnect_session.generation, 4ULL);
+	cancel_delayed_work_sync(&dcp->typec_reconnect_wq);
+
+	/*
+	 * Exhausted reconnect budget with stale connected=true and
+	 * dptxport[0].connected=false still arms dropped-sink recovery,
+	 * runs dcp_typec_dropped_work(), and enters dcp_dptx_recover_irq().
+	 */
+	dcp->typec_reconnect_tries = 5;
+	con->connected = true;
+	dcp->dptxport[0].connected = false;
+	dcp_typec_link_fault_work(&dcp->typec_link_fault_work);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&dcp->typec_reconnect_wq));
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->typec_dropped_wq));
+	KUNIT_EXPECT_TRUE(test, dcp->relink.dropped);
+	KUNIT_EXPECT_EQ(test, dcp->relink.drop_probes, 1U);
+	/* Without a live DPTX service, recover_irq returns -EAGAIN (not 0). */
+	KUNIT_EXPECT_EQ(test, dcp_dptx_recover_irq(dcp), -EAGAIN);
+	cancel_delayed_work_sync(&dcp->typec_dropped_wq);
+	/* Running the worker advances the auto-probe sequence while unlinked. */
+	dcp_typec_dropped_work(&dcp->typec_dropped_wq.work);
+	KUNIT_EXPECT_EQ(test, dcp->relink.drop_probes, 2U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->typec_dropped_wq));
+	cancel_delayed_work_sync(&dcp->typec_dropped_wq);
+	dcp_relink_connected(&dcp->relink, true);
+
+	/* Connected DPTX + connected sink + !valid queues delayed retrain check. */
+	con->connected = true;
+	dcp->dptxport[0].connected = true;
+	dcp_typec_link_fault_work(&dcp->typec_link_fault_work);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->hotplug_retrain_retry_wq));
+	cancel_delayed_work_sync(&dcp->hotplug_retrain_retry_wq);
+
+	/* Connected DPTX + disconnected sink arms bounded dropped-sink probe. */
+	con->connected = false;
+	dcp_typec_link_fault_work(&dcp->typec_link_fault_work);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&dcp->typec_dropped_wq));
+	cancel_delayed_work_sync(&dcp->typec_dropped_wq);
+	cancel_work_sync(&dcp->typec_link_fault_work);
+	cancel_work_sync(&con->hotplug_wq);
+	mutex_destroy(&dcp->tb_lock);
+	mutex_destroy(&dcp->hpd_mutex);
+}
+
 static struct kunit_case relink_cases[] = {
 	KUNIT_CASE(relink_bounce_test),
 	KUNIT_CASE(relink_mode_gone_test),
@@ -987,6 +1118,7 @@ static struct kunit_case relink_cases[] = {
 	KUNIT_CASE(relink_fault_during_modeset_test),
 	KUNIT_CASE(relink_fault_after_modeset_test),
 	KUNIT_CASE(relink_fault_inactive_test),
+	KUNIT_CASE(relink_fault_v13_5_typec_test),
 	KUNIT_CASE(relink_no_reply_test),
 	KUNIT_CASE(relink_nonzero_reply_test),
 	{}

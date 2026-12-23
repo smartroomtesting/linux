@@ -739,6 +739,15 @@ static void dcp_t6041_ext_relink_policy(struct kunit *test)
 	ext->ext272_pipe_off = false;
 	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
 
+	ext->fw_compat = DCP_FIRMWARE_V_13_5;
+	ext->pipe_off = true;
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
+	ext->active_typec_route = (struct apple_dcp_typec_route *)1;
+	KUNIT_EXPECT_TRUE(test, dcp_external_pipe_off(&pdev));
+	ext->pipe_off = false;
+	KUNIT_EXPECT_FALSE(test, dcp_external_pipe_off(&pdev));
+	ext->active_typec_route = NULL;
+
 	WRITE_ONCE(dcp_t6041_host, saved_host);
 }
 

@@ -573,6 +573,7 @@ apple_connector_detect(struct drm_connector *connector, bool force)
 		return connector_status_disconnected;
 	if (dcp_connector_connected(apple_connector)) {
 		if (force) {
+			dcp_typec_probe_dropped(apple_connector);
 			dcp_hdmi_probe_zero_modes(apple_connector, true);
 			dcp_clamshell_probed(apple_connector, true);
 		}

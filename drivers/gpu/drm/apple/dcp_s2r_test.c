@@ -937,6 +937,7 @@ static void dcp_s2r_remove_unregisters_pm_notifiers(struct kunit *test)
 
 	/* An external DCP without a session only needs its two works disabled. */
 	dcp->external = true;
+	INIT_WORK(&dcp->typec_link_fault_work, dcp_s2r_test_unused_work);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, dcp_s2r_test_unused_work);
 	INIT_WORK(&dcp->external_work, dcp_s2r_test_unused_work);
 

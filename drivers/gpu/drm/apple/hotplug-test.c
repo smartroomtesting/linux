@@ -79,8 +79,13 @@ static void hotplug_cleanup(void *data)
 	cancel_work_sync(&fixture->connector.hotplug_wq);
 	cancel_work_sync(&fixture->connector.bl_sync_wq);
 	cancel_work_sync(&fixture->connector.bl_commit_wq);
+	cancel_delayed_work_sync(&fixture->dcp.hotplug_retrain_retry_wq);
 	apple_connector_invalidate_edid(&fixture->connector);
 	mutex_destroy(&fixture->connector.bl_lock);
+}
+
+static void hotplug_retry_noop(struct work_struct *work)
+{
 }
 
 static int hotplug_test_init(struct kunit *test)
@@ -110,6 +115,7 @@ static int hotplug_test_init(struct kunit *test)
 	apple_connector_edid_init(&fixture->connector);
 	apple_connector_backlight_init(&fixture->connector);
 	INIT_WORK(&fixture->connector.hotplug_wq, dcp_hotplug);
+	INIT_DELAYED_WORK(&fixture->dcp.hotplug_retrain_retry_wq, hotplug_retry_noop);
 	fixture->dcp.dev = dev;
 	fixture->dcp.connector = &fixture->connector;
 	fixture->dcp.nr_modes = 1;
@@ -269,6 +275,30 @@ static void hotplug_route_failure_notify(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, work_pending(&fixture->connector.hotplug_wq));
 }
 
+static void hotplug_route_failure_typec_active_crtc(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct drm_crtc crtc = {};
+	struct apple_dcp_typec_route route = {};
+
+	fixture->connector.connected = true;
+	fixture->dcp.active_typec_route = &route;
+	fixture->connector.base.state->crtc = &crtc;
+	fixture->connector.base.state->link_status = DRM_MODE_LINK_STATUS_GOOD;
+	WRITE_ONCE(fixture->dcp.mode_state.valid, false);
+
+	dcp_route_failure_notify(&fixture->connector);
+	flush_work(&fixture->connector.hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 1U);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status,
+			(u64)DRM_MODE_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
+	KUNIT_EXPECT_TRUE(test,
+			  delayed_work_pending(&fixture->dcp.hotplug_retrain_retry_wq));
+	KUNIT_EXPECT_FALSE(test, work_pending(&fixture->connector.hotplug_wq));
+	fixture->connector.base.state->crtc = NULL;
+}
+
 static void hotplug_coalesced_ready(struct kunit *test)
 {
 	struct hotplug_fixture *fixture = test->priv;
@@ -332,6 +362,7 @@ static void hotplug_disconnected_hpd_invalidates_inflight_modeset(struct kunit *
 
 static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_route_failure_notify),
+	KUNIT_CASE(hotplug_route_failure_typec_active_crtc),
 	KUNIT_CASE(hotplug_coalesced_ready),
 	KUNIT_CASE(hotplug_connected),
 	KUNIT_CASE(hotplug_disconnected),

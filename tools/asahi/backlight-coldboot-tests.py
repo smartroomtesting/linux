@@ -74,7 +74,7 @@ struct apple_dcp {
  struct { bool update; u32 maximum; } brightness;
  bool panel_cold_poweron;
  struct delayed_work swap_watchdog_wq;
- bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing,ext_relinking,ext272_pipe_off;
+ bool panel,m4,v14,external,typec,pipe_enabled_h17p,crashed,quiescing,ext_relinking,ext272_pipe_off,pipe_off;
  bool typec_crtc_off,typec_cable_connected,typec_follow_start,typec_poweron_hpd,hdmi_yielded;
  unsigned crtc_unplugs,typec_unplugs,typec_generation,typec_reconnect_tries,external_generation,external_crtc_generation;
  int external_lock,hpd_mutex,relink_lock,relink,typec_iomfb_hpd_ready;

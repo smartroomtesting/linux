@@ -3896,14 +3896,13 @@ void dcp_route_failure_notify(struct apple_connector *connector)
  * compositor modeset completed before the sink dropped the link again.
  */
 #define DCP_HOTPLUG_RETRAIN_MAX		5
-#define DCP_HOTPLUG_RETRAIN_WINDOW	(30 * HZ)
 #define DCP_HOTPLUG_REPLUG_GAP		(3 * HZ)
 
 static void dcp_hotplug_retrain_reset(struct apple_dcp *dcp, const char *why)
 {
-	if (dcp->hotplug_retrain_stopped)
+	if (READ_ONCE(dcp->hotplug_retrain_stopped))
 		dev_dbg(dcp->dev, "hotplug: link retrains resumed (%s)\n", why);
-	dcp->hotplug_retrain_stopped = false;
+	WRITE_ONCE(dcp->hotplug_retrain_stopped, false);
 	dcp->hotplug_retrains = 0;
 }
 
@@ -3923,19 +3922,26 @@ static void dcp_hotplug_retrain_note(struct apple_dcp *dcp, bool connected)
 	dcp->hotplug_disconnect_at = 0;
 }
 
-static bool dcp_hotplug_retrain_allowed(struct apple_dcp *dcp)
+static bool dcp_hotplug_retrain_can_retry(struct apple_dcp *dcp)
 {
 	unsigned long now = jiffies;
 
 	if (dcp->hotplug_retrains &&
 	    time_after_eq(now, dcp->hotplug_retrain_since + DCP_HOTPLUG_RETRAIN_WINDOW))
 		dcp_hotplug_retrain_reset(dcp, "window over");
-	if (dcp->hotplug_retrain_stopped)
+	return !READ_ONCE(dcp->hotplug_retrain_stopped);
+}
+
+static bool dcp_hotplug_retrain_allowed(struct apple_dcp *dcp)
+{
+	unsigned long now = jiffies;
+
+	if (!dcp_hotplug_retrain_can_retry(dcp))
 		return false;
 	if (!dcp->hotplug_retrains)
-		dcp->hotplug_retrain_since = now;
+		WRITE_ONCE(dcp->hotplug_retrain_since, now);
 	if (++dcp->hotplug_retrains > DCP_HOTPLUG_RETRAIN_MAX) {
-		dcp->hotplug_retrain_stopped = true;
+		WRITE_ONCE(dcp->hotplug_retrain_stopped, true);
 		dev_warn(dcp->dev,
 			 "hotplug: %u link retrains within %u s, the sink keeps dropping the link; next kernel retrain when the window ends\n",
 			 DCP_HOTPLUG_RETRAIN_MAX,
@@ -4125,6 +4131,35 @@ void dcp_hotplug(struct work_struct *work)
 				 ret);
 			dcp_link_recovery_schedule(dcp);
 		}
+	} else if (notify_only && !gated && !dcp_is_ext26(dcp) &&
+		   connector->base.state && dcp_is_typec_output(dcp) &&
+		   !READ_ONCE(dcp->mode_state.valid) && connected &&
+		   !READ_ONCE(dcp->typec_crtc_off) &&
+		   !READ_ONCE(dcp->typec_enable_pending) &&
+		   !READ_ONCE(dcp->mode_state.changing) &&
+		   !READ_ONCE(dcp->ext_relinking)) {
+		struct drm_connector *conn = &connector->base;
+		struct drm_modeset_lock *lock = &conn->dev->mode_config.connection_mutex;
+		bool has_crtc;
+
+		/*
+		 * A failed Type-C route enable left an active CRTC dark with
+		 * valid_mode=0. Mark the link bad for userspace and schedule a
+		 * bounded delayed retrain retry instead of leaving the output
+		 * stuck at link_status=GOOD indefinitely.
+		 */
+		drm_modeset_lock(lock, NULL);
+		has_crtc = conn->state && conn->state->crtc &&
+			   !READ_ONCE(dcp->mode_state.valid) &&
+			   !READ_ONCE(dcp->mode_state.changing);
+		if (has_crtc)
+			conn->state->link_status = DRM_LINK_STATUS_BAD;
+		drm_modeset_unlock(lock);
+
+		if (has_crtc && dcp_hotplug_retrain_can_retry(dcp))
+			queue_delayed_work(system_freezable_wq,
+					   &dcp->hotplug_retrain_retry_wq,
+					   msecs_to_jiffies(DCP_LINK_RECOVERY_DELAY_MS));
 	}
 
 notify:

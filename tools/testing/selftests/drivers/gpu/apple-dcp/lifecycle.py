@@ -52,11 +52,13 @@ static void drop_lock(struct lock_guard *g) { assert(*g->lock); *g->lock = 0; }
 #define dcp_t8132_ext_hw(d) ((d)->t8132)
 #define dcp_uses_t6020_tunnel_flow(d) ((d)->tunnel)
 #define dev_warn(...) ((void)0)
-static unsigned calls, errors, kicks, tiles;
+static unsigned calls, errors, kicks, tiles, drop_probes;
 static bool replace, stale;
 static int connect_result;
 #define dev_err(...) ((void)++errors)
 #define dcp_announce_kick(d) ((void)++kicks)
+static void dcp_typec_arm_dropped_probe_locked(struct apple_dcp *d)
+{ assert(d->hpd_mutex); drop_probes++; }
 static struct dcp_fabric_session dcp_session_locked(struct apple_dcp *d)
 { assert(d->hpd_mutex); return (struct dcp_fabric_session){1}; }
 static bool dcp_session_valid_locked(struct apple_dcp *d,
@@ -99,7 +101,7 @@ int main(void)
    struct apple_dcp d = {.sessionless = sessionless, .tunnel = flow == 1,
                         .t8132 = flow == 2, .typec_cable_connected = true};
    unsigned limit = flow ? 1 : DPTX_RECONNECT_RETRIES;
-   calls = errors = kicks = tiles = 0;
+   calls = errors = kicks = tiles = drop_probes = 0;
    connect_result = -ETIMEDOUT;
    request(&d);
    for (unsigned n = 1; n <= limit; n++) {
@@ -108,7 +110,7 @@ int main(void)
     assert(d.typec_reconnect_wq.pending == (n < limit));
     if (n < limit) assert(d.typec_reconnect_wq.delay == DPTX_RECONNECT_DELAY);
    }
-   assert(calls == limit && errors == 1);
+   assert(calls == limit && errors == 1 && drop_probes == 1);
    request(&d);
    assert(d.typec_reconnect_tries == 0);
 

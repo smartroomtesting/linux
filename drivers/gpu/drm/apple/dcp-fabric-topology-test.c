@@ -624,6 +624,7 @@ static void topology_sleep_release_tunnel_test(struct kunit *test)
 	s64 ms[2];
 
 	test->priv = &r;
+	INIT_WORK(&dcp->typec_link_fault_work, topology_noop);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, topology_noop);
 	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob, topology_sleep_disconnect);
 	for (pass = 0; pass < 2; pass++) {

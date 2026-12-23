@@ -1809,6 +1809,8 @@ struct apple_dcp {
 	/* IOMFB reports its video interface ready after DPTX link training. */
 	struct completion typec_iomfb_hpd_ready;
 	struct delayed_work typec_reconnect_wq;
+	/* Offloads DCP 12.3/13.5 link-fault recovery off the AFK RX worker. */
+	struct work_struct typec_link_fault_work;
 	u32 typec_reconnect_tries; /* hpd_mutex */
 	u32 typec_reconnect_generation; /* hpd_mutex; independent of the fabric session */
 	struct dcp_fabric_session typec_reconnect_session; /* hpd_mutex */
@@ -2163,7 +2165,20 @@ void dcp_announce_arm(struct apple_dcp *dcp);
 void dcp_announce_work(struct work_struct *work);
 void dcp_external_crtc_released(struct apple_dcp *dcp);
 bool dcp_external_has_sink(struct apple_dcp *dcp);
-void dcp_external_link_fault(struct apple_dcp *dcp);
+#define DCP_HOTPLUG_RETRAIN_WINDOW	(30 * HZ)
+
+static inline bool
+dcp_hotplug_retrain_budget_stopped(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->hotplug_retrain_stopped) &&
+	       time_before(jiffies,
+			   READ_ONCE(dcp->hotplug_retrain_since) +
+			   DCP_HOTPLUG_RETRAIN_WINDOW);
+}
+
+void dcp_external_link_fault(struct apple_dcp *dcp, u32 fault);
+void dcp_typec_link_fault_work(struct work_struct *work);
+void dcp_typec_dropped_work(struct work_struct *work);
 irqreturn_t dcp_desktop_dp2hdmi_hpd(struct apple_dcp *dcp);
 void disconnected_hpd_event(struct apple_connector *con);
 

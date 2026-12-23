@@ -2240,6 +2240,47 @@ bool dcp_external_has_sink(struct apple_dcp *dcp)
 	       (dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0);
 }
 
+static bool dcp_queue_typec_reconnect_bounded_locked(struct apple_dcp *dcp,
+						     unsigned long delay);
+static void dcp_typec_arm_dropped_probe_locked(struct apple_dcp *dcp);
+
+/*
+ * Offloads DCP 12.3/13.5 link-fault recovery off the AFK RX worker so
+ * acquiring hpd_mutex never stalls command replies on the endpoint.
+ */
+void dcp_typec_link_fault_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp =
+		container_of(work, struct apple_dcp, typec_link_fault_work);
+
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->quiescing) ||
+	    READ_ONCE(dcp->mode_state.valid) ||
+	    READ_ONCE(dcp->mode_state.changing))
+		return;
+	guard(mutex)(&dcp->hpd_mutex);
+	if (!dcp->typec_cable_connected || !dcp->typec_work_enabled ||
+	    dcp->ext_idle_paused || READ_ONCE(dcp->typec_crtc_off) ||
+	    READ_ONCE(dcp->typec_enable_pending) ||
+	    READ_ONCE(dcp->typec_follow_retiring))
+		return;
+	if (!dcp->dptxport[0].connected) {
+		unsigned long delay =
+			msecs_to_jiffies(DCP_LINK_RECOVERY_DELAY_MS);
+
+		if (!dcp_queue_typec_reconnect_bounded_locked(dcp, delay))
+			dcp_typec_arm_dropped_probe_locked(dcp);
+	} else if (dcp->typec_connector &&
+		   !READ_ONCE(dcp->typec_connector->connected)) {
+		dcp_typec_arm_dropped_probe_locked(dcp);
+	} else if (dcp->connector &&
+		   READ_ONCE(dcp->connector->connected) &&
+		   !dcp_hotplug_retrain_budget_stopped(dcp)) {
+		queue_delayed_work(system_freezable_wq,
+				   &dcp->hotplug_retrain_retry_wq,
+				   msecs_to_jiffies(DCP_LINK_RECOVERY_DELAY_MS));
+	}
+}
+
 /*
  * The firmware reports that the DisplayPort sink stopped answering, or that
  * the link did not start.  On the external H17P display, the mode set
@@ -2248,12 +2289,47 @@ bool dcp_external_has_sink(struct apple_dcp *dcp)
  * or report the display lost (dcp_external_relink()).  A mode set still in
  * flight reports this itself when it finishes, and before any mode was set
  * there is nothing to recover.
+ *
+ * On DCP 12.3/13.5 direct Type-C outputs, DEVICE_NOT_RESPONDING and
+ * DEVICE_NOT_STARTED with a connected cable can follow a failed route enable
+ * or disturb a live stream: invalidate any active mode and offload bounded
+ * recovery to typec_link_fault_work so RX callbacks never take hpd_mutex.
+ * Transient DEVICE_BUSY_TIMEOUT notifications are ignored on this path so
+ * healthy live streams are not disturbed.
  */
-void dcp_external_link_fault(struct apple_dcp *dcp)
+void dcp_external_link_fault(struct apple_dcp *dcp, u32 fault)
 {
 	dcp_180hz_invalidate(dcp);
-	if (dcp_is_retained_external(dcp) && dcp_mode_invalidate(&dcp->mode_state))
+	if (dcp_is_retained_external(dcp)) {
+		if (dcp_mode_invalidate(&dcp->mode_state))
+			dcp_handle_hotplug_actions(dcp, DCP_HOTPLUG_NOTIFY);
+		return;
+	}
+	if (fault != DPTX_APCALL_DEVICE_NOT_RESPONDING &&
+	    fault != DPTX_APCALL_DEVICE_NOT_STARTED)
+		return;
+	if (dcp->external_native || !dcp_is_typec_output(dcp) ||
+	    dcp_is_usb4_output(dcp) ||
+	    (dcp->fw_compat != DCP_FIRMWARE_V_12_3 &&
+	     dcp->fw_compat != DCP_FIRMWARE_V_13_5))
+		return;
+	if (!READ_ONCE(dcp->typec_cable_connected) ||
+	    !READ_ONCE(dcp->typec_work_enabled) ||
+	    READ_ONCE(dcp->ext_idle_paused) ||
+	    READ_ONCE(dcp->typec_crtc_off) ||
+	    READ_ONCE(dcp->typec_enable_pending) ||
+	    READ_ONCE(dcp->typec_follow_retiring) ||
+	    READ_ONCE(dcp->crashed) ||
+	    READ_ONCE(dcp->quiescing))
+		return;
+	if (!dcp_hotplug_retrain_budget_stopped(dcp) &&
+	    dcp_mode_invalidate(&dcp->mode_state)) {
 		dcp_handle_hotplug_actions(dcp, DCP_HOTPLUG_NOTIFY);
+		return;
+	}
+	if (!READ_ONCE(dcp->mode_state.valid) &&
+	    !READ_ONCE(dcp->mode_state.changing))
+		queue_work(system_freezable_wq, &dcp->typec_link_fault_work);
 }
 
 static void dcp_recv_msg(void *cookie, u8 endpoint, u64 message)
@@ -2974,6 +3050,33 @@ static void dcp_queue_typec_reconnect_locked(struct apple_dcp *dcp,
 	dcp->typec_reconnect_generation++;
 	dcp->typec_reconnect_tries = 0;
 	mod_delayed_work(system_freezable_wq, &dcp->typec_reconnect_wq, delay);
+}
+
+/*
+ * Queue a Type-C reconnect without resetting the retry budget when a sequence
+ * for the current cable generation is already pending or exhausted. Returns
+ * true when a reconnect is now pending, or false when the budget is exhausted
+ * or the output cannot queue a bounded reconnect.
+ */
+static bool dcp_queue_typec_reconnect_bounded_locked(struct apple_dcp *dcp,
+						     unsigned long delay)
+{
+	lockdep_assert_held(&dcp->hpd_mutex);
+	if (dcp_typec_sessionless(dcp) || !dcp->typec_cable_connected)
+		return false;
+	if (delayed_work_pending(&dcp->typec_reconnect_wq))
+		return true;
+	if (dcp->typec_reconnect_session.generation == dcp->typec_generation) {
+		if (dcp->typec_reconnect_tries >= DPTX_RECONNECT_RETRIES)
+			return false;
+		dcp->typec_reconnect_session = dcp_session_locked(dcp);
+		dcp->typec_reconnect_generation++;
+		mod_delayed_work(system_freezable_wq, &dcp->typec_reconnect_wq,
+				 delay);
+		return true;
+	}
+	dcp_queue_typec_reconnect_locked(dcp, delay);
+	return true;
 }
 
 void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay)
@@ -4660,7 +4763,6 @@ out_unlock:
 }
 
 #define DCP_LINK_RECOVERY_TRIES		4
-#define DCP_LINK_RECOVERY_DELAY_MS	2000
 
 /*
  * A retrain after a hotplug found no mode for the active CRTC: the sink's
@@ -4704,7 +4806,7 @@ static void dcp_hotplug_retrain_retry_work(struct work_struct *work)
 	struct apple_connector *connector = READ_ONCE(dcp->connector);
 
 	if (connector && READ_ONCE(connector->connected))
-		schedule_work(&connector->hotplug_wq);
+		dcp_queue_hotplug(connector);
 }
 
 static void dcp_typec_reconnect_work(struct work_struct *work)
@@ -4784,6 +4886,7 @@ static void dcp_typec_reconnect_work(struct work_struct *work)
 					 DPTX_RECONNECT_DELAY);
 			return;
 		}
+		dcp_typec_arm_dropped_probe_locked(dcp);
 	}
 
 	dev_err(dcp->dev, "Type-C DPTX reconnect failed after %u attempts: %d\n",
@@ -4946,11 +5049,26 @@ bool dcp_typec_relink(struct apple_dcp *dcp)
 }
 
 /*
- * Recovery worker for a Type-C sink that DCP dropped long after link-up while
- * HPD stayed high (e.g. a DP KVM switched away and back). Reuses the IRQ_HPD
- * recovery path without emitting spurious hotplugs while the sink is absent.
+ * Whether a cable-connected Type-C output needs dropped-link recovery: either
+ * firmware reported the connector disconnected while cable HPD stayed high, or
+ * DPTX port 0 is unlinked (for example after a failed park/prepare or exhausted
+ * reconnect while the connector still reports stale connected).
  */
-static void dcp_typec_dropped_work(struct work_struct *work)
+static bool dcp_typec_link_dropped_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->hpd_mutex);
+	return dcp->typec_connector &&
+	       (!READ_ONCE(dcp->typec_connector->connected) ||
+		!dcp->dptxport[0].connected);
+}
+
+/*
+ * Recovery worker for a Type-C sink that DCP dropped long after link-up while
+ * HPD stayed high (e.g. a DP KVM switched away and back), or whose DPTX link
+ * failed to reconnect. Reuses the IRQ_HPD recovery path without emitting
+ * spurious hotplugs while the sink is absent.
+ */
+void dcp_typec_dropped_work(struct work_struct *work)
 {
 	struct apple_dcp *dcp =
 		container_of(to_delayed_work(work), struct apple_dcp,
@@ -4958,7 +5076,8 @@ static void dcp_typec_dropped_work(struct work_struct *work)
 	unsigned long flags;
 	unsigned int delay_ms = 0;
 	u64 generation;
-	bool run, again;
+	bool run, again, reconnected = false;
+	int ret;
 
 	scoped_guard(mutex, &dcp->hpd_mutex) {
 		generation = dcp->typec_generation;
@@ -4968,18 +5087,26 @@ static void dcp_typec_dropped_work(struct work_struct *work)
 		      dcp->typec_cable_connected && dcp->typec_work_enabled &&
 		      !dcp->ext_idle_paused && !dcp->typec_crtc_off &&
 		      !dcp->typec_hpd_held && !dcp->typec_follow_retiring &&
-		      dcp->typec_connector &&
-		      !READ_ONCE(dcp->typec_connector->connected);
+		      dcp_typec_link_dropped_locked(dcp);
 		spin_unlock_irqrestore(&dcp->relink_lock, flags);
 	}
 	if (!run)
 		goto out;
 
+	ret = dcp_dptx_recover_irq(dcp);
 	dev_dbg(dcp->dev, "dropped Type-C sink recovery probe returned %d\n",
-		dcp_dptx_recover_irq(dcp));
+		ret);
+	if (!ret) {
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			reconnected = dcp->typec_connector &&
+				      READ_ONCE(dcp->typec_connector->connected) &&
+				      dcp->dptxport[0].connected;
+	}
 
 out:
 	spin_lock_irqsave(&dcp->relink_lock, flags);
+	if (reconnected)
+		dcp_relink_connected(&dcp->relink, false);
 	again = run && dcp_relink_probe_end(&dcp->relink, jiffies, &delay_ms);
 	if (again) {
 		mod_delayed_work(system_freezable_wq, &dcp->typec_dropped_wq,
@@ -4989,6 +5116,8 @@ out:
 		dcp->relink.probe_auto = false;
 	}
 	spin_unlock_irqrestore(&dcp->relink_lock, flags);
+	if (reconnected && dcp->typec_connector)
+		dcp_queue_hotplug(dcp->typec_connector);
 }
 
 static void dcp_typec_cancel_dropped_probe_locked(struct apple_dcp *dcp)
@@ -5023,8 +5152,8 @@ static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *dcp)
 }
 
 /*
- * Called from forced DRM connector detection while disconnected: if DCP
- * dropped a native Type-C sink whose cable HPD stayed high, queue an
+ * Called from forced DRM connector detection: if DCP dropped a native Type-C
+ * sink or left its DPTX link unlinked while cable HPD stayed high, queue an
  * asynchronous recovery probe without blocking under DRM modeset locks.
  */
 void dcp_typec_probe_dropped(struct apple_connector *connector)
@@ -5048,7 +5177,8 @@ void dcp_typec_probe_dropped(struct apple_connector *connector)
 	    READ_ONCE(dcp->typec_crtc_off) ||
 	    READ_ONCE(dcp->typec_hpd_held) ||
 	    READ_ONCE(dcp->typec_follow_retiring) ||
-	    READ_ONCE(connector->connected))
+	    (READ_ONCE(connector->connected) &&
+	     READ_ONCE(dcp->dptxport[0].connected)))
 		return;
 
 	spin_lock_irqsave(&dcp->relink_lock, flags);
@@ -5658,8 +5788,7 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 	mutex_lock(&dcp->hpd_mutex);
 	if (dcp->external_native || dcp_is_retained_external(dcp) ||
 	    !dcp_is_typec_output(dcp) || dcp_is_usb4_output(dcp) ||
-	    !dcp->typec_connector ||
-	    READ_ONCE(dcp->typec_connector->connected) ||
+	    !dcp_typec_link_dropped_locked(dcp) ||
 	    READ_ONCE(dcp->typec_crtc_off)) {
 		ret = 0;
 		goto out_unlock;
@@ -5708,6 +5837,7 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 		goto out_unlock;
 	}
 	dcp->dptxport[0].connected = false;
+	dcp->dptxport[0].release_owed = false;
 	mutex_unlock(&dcp->hpd_mutex);
 
 	/* Another delivered IRQ must confirm release before a failed attempt retries. */
@@ -5716,6 +5846,40 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 out_unlock:
 	mutex_unlock(&dcp->hpd_mutex);
 	return ret;
+}
+
+/*
+ * Arm bounded dropped-sink recovery for a cable-connected non-native Type-C
+ * port whose connector is disconnected or whose DPTX link is unlinked after a
+ * failed prepare, exhausted reconnect, or link fault.
+ */
+static void dcp_typec_arm_dropped_probe_locked(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+	unsigned int delay_ms = 0;
+	bool probe;
+
+	lockdep_assert_held(&dcp->hpd_mutex);
+	if (dcp->fw_compat == DCP_FIRMWARE_H17P || dcp->external_native ||
+	    !dcp_is_typec_output(dcp) || dcp_is_usb4_output(dcp) ||
+	    dcp_is_retained_external(dcp) || !dcp->typec_work_enabled ||
+	    dcp->ext_idle_paused || !dcp->typec_cable_connected ||
+	    READ_ONCE(dcp->typec_crtc_off) ||
+	    READ_ONCE(dcp->typec_hpd_held) ||
+	    !dcp_typec_link_dropped_locked(dcp))
+		return;
+
+	spin_lock_irqsave(&dcp->relink_lock, flags);
+	probe = dcp_relink_mark_dropped(&dcp->relink, dcp->typec_generation,
+					jiffies, &delay_ms);
+	if (probe)
+		mod_delayed_work(system_freezable_wq, &dcp->typec_dropped_wq,
+				 msecs_to_jiffies(delay_ms));
+	spin_unlock_irqrestore(&dcp->relink_lock, flags);
+	if (probe)
+		dev_info(dcp->dev,
+			 "armed dropped Type-C sink recovery probe in %u ms\n",
+			 delay_ms);
 }
 
 /*
@@ -7300,14 +7464,44 @@ int dcp_typec_prepare_route(struct apple_dcp *dcp)
 	scoped_guard(mutex, &dcp->hpd_mutex)
 		generation = dcp->typec_generation;
 	ret = dcp_dptx_connect(dcp, 0);
-	if (ret)
+	if (ret) {
+		if (ret != -ENODEV && ret != -ESHUTDOWN && ret != -ESTALE &&
+		    !dcp_is_retained_external(dcp) && dcp_is_typec_output(dcp)) {
+			if (dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
+			    dcp->fw_compat == DCP_FIRMWARE_V_13_5)
+				WRITE_ONCE(dcp->pipe_off, true);
+			guard(mutex)(&dcp->hpd_mutex);
+			if (generation == dcp->typec_generation &&
+			    dcp->typec_cable_connected) {
+				dcp->typec_follow_start = false;
+				WRITE_ONCE(dcp->typec_crtc_off, false);
+				if (!dcp_queue_typec_reconnect_bounded_locked(dcp,
+									      DPTX_RECONNECT_DELAY))
+					dcp_typec_arm_dropped_probe_locked(dcp);
+			}
+		}
 		return ret;
+	}
 	ready = wait_for_completion_timeout(&dcp->typec_iomfb_hpd_ready,
 					    msecs_to_jiffies(3000));
 	guard(mutex)(&dcp->hpd_mutex);
 	if (generation != dcp->typec_generation || !dcp->typec_cable_connected)
 		return -ESTALE;
-	return ready ? 0 : -ETIMEDOUT;
+	if (!ready) {
+		if (!dcp_is_retained_external(dcp) && dcp_is_typec_output(dcp)) {
+			if (dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
+			    dcp->fw_compat == DCP_FIRMWARE_V_13_5)
+				WRITE_ONCE(dcp->pipe_off, true);
+			dcp->typec_follow_start = false;
+			WRITE_ONCE(dcp->typec_crtc_off, false);
+			if (dcp->dptxport[0].connected ||
+			    !dcp_queue_typec_reconnect_bounded_locked(dcp,
+								      DPTX_RECONNECT_DELAY))
+				dcp_typec_arm_dropped_probe_locked(dcp);
+		}
+		return -ETIMEDOUT;
+	}
+	return 0;
 }
 
 static void _dcp_poweron(struct apple_dcp *dcp)
@@ -7410,12 +7604,14 @@ int dcp_poweron(struct platform_device *pdev)
 	ret = dcp_ext_idle_wake(dcp);
 	if (ret) {
 		dcp_ext_release(dcp);
+		WRITE_ONCE(dcp->pipe_off, true);
 		WRITE_ONCE(dcp->crashed, true);
 		return ret;
 	}
 	ret = dcp_fabric_pmp_crtc_on(dcp);
 	if (ret) {
 		dcp_ext_release(dcp);
+		WRITE_ONCE(dcp->pipe_off, true);
 		return ret;
 	}
 
@@ -7579,6 +7775,9 @@ bool dcp_external_pipe_off(struct platform_device *pdev)
 		return false;
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
 		return dcp->desktop->ext_pipe_off;
+	if (dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
+	    dcp->fw_compat == DCP_FIRMWARE_V_13_5)
+		return dcp_is_typec_output(dcp) && READ_ONCE(dcp->pipe_off);
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 	       dcp->desktop_external && READ_ONCE(dcp->ext272_pipe_off);
 }
@@ -9103,6 +9302,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 	if (release_cable && dcp_is_retained_external(dcp))
 		dpavservep_detach(dcp);
 	/* Block new enqueues as well as draining users of the AFK endpoints. */
+	disable_work_sync(&dcp->typec_link_fault_work);
 	disable_delayed_work_sync(&dcp->typec_reconnect_wq);
 	disable_delayed_work_sync(&dcp->placeholder_edid_wq);
 	/*
@@ -9136,6 +9336,7 @@ VISIBLE_IF_KUNIT void dcp_disable_typec_work(struct apple_dcp *dcp, bool release
 
 VISIBLE_IF_KUNIT void dcp_enable_typec_work(struct apple_dcp *dcp)
 {
+	enable_work(&dcp->typec_link_fault_work);
 	enable_delayed_work(&dcp->typec_reconnect_wq);
 	enable_delayed_work(&dcp->placeholder_edid_wq);
 	enable_delayed_work(&dcp->typec_relink_wq);
@@ -11475,6 +11676,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	init_completion(&dcp->s2r_13_5_a500_done);
 	init_waitqueue_head(&dcp->typec_fw_wq);
 	init_completion(&dcp->typec_iomfb_hpd_ready);
+	INIT_WORK(&dcp->typec_link_fault_work, dcp_typec_link_fault_work);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq,
 			  dcp_typec_reconnect_work);
 	INIT_DELAYED_WORK(&dcp->hdmi_off_unplug_wq, dcp_hdmi_off_unplug_work);
@@ -11522,6 +11724,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	INIT_WORK(&dcp->bl_update_wq, dcp_work_update_backlight);
 	mutex_init(&dcp->bl_register_mutex);
 	/* Balanced by enable at successful component bind. */
+	disable_work(&dcp->typec_link_fault_work);
 	disable_delayed_work(&dcp->typec_reconnect_wq);
 	disable_delayed_work(&dcp->placeholder_edid_wq);
 	disable_delayed_work(&dcp->typec_relink_wq);

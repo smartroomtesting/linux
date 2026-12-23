@@ -13,6 +13,8 @@
 #include "dcp-fabric.h"
 #include "parser.h"
 
+#define DCP_LINK_RECOVERY_DELAY_MS 2000
+
 bool dcp_h17p_external_supported(struct device_node *np);
 bool dcp_h17p_external_v27(struct device_node *np);
 bool dcp_h17p_external_ready(struct device_node *np);

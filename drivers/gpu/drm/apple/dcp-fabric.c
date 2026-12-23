@@ -3109,7 +3109,8 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 		else if (dcp->typec_connector && dcp->external_native)
 			ret = dcp_dptx_sink_irq(dcp);
 		else if (dcp->typec_connector && !dcp_typec_sink_relink(dcp))
-			ret = READ_ONCE(dcp->typec_connector->connected) ?
+			ret = (READ_ONCE(dcp->typec_connector->connected) &&
+			       READ_ONCE(dcp->dptxport[0].connected)) ?
 			      dcp_dptx_sink_irq(dcp) : dcp_dptx_recover_irq(dcp);
 		if (ret)
 			return ret;

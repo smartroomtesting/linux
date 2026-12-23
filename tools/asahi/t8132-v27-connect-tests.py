@@ -436,7 +436,7 @@ struct apple_dcp {
 	struct dcp_fabric_session typec_reconnect_session;
 	struct delayed_work typec_reconnect_wq, placeholder_edid_wq, typec_dropped_wq;
 	struct afk_ticket t8132_release;
-	struct work_struct t8132_port_work;
+	struct work_struct t8132_port_work, typec_link_fault_work;
 	/* What dcp_disable_typec_work() and dcp_enable_typec_work() also stop and start */
 	struct { bool stopped; } announce;
 	struct delayed_work typec_relink_wq, announce_wq, external_stop_retry_wq, hdmi_settle_wq,
@@ -706,6 +706,7 @@ static void dcp_relink_attach(void *r, u64 g) { (void)r; (void)g; }
 static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool c) { (void)d; (void)g; (void)c; }
 static bool dcp_j714s_ext(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_announce_kick(struct apple_dcp *d) { (void)d; }
+static void dcp_typec_arm_dropped_probe_locked(struct apple_dcp *d) { (void)d; }
 static void dcp_180hz_notify(struct apple_dcp *d) { (void)d; }
 static int dcp_dptx_connect(struct apple_dcp *d, u32 port) { (void)d; (void)port; abort(); }
 static int dcp_dptx_connect_tile(struct apple_dcp *d) { (void)d; return 0; }

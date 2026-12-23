@@ -108,6 +108,7 @@ static struct announce_test *announce_test_init(struct kunit *test)
 	mutex_init(&dcp->dcpavserv.lock);
 	spin_lock_init(&dcp->metadata.lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
+	INIT_WORK(&dcp->typec_link_fault_work, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, announce_test_noop);
 	INIT_DELAYED_WORK(&dcp->typec_relink_wq, announce_test_noop);

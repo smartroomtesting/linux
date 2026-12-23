@@ -4,6 +4,7 @@
 
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_client.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_kunit_helpers.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_modeset_lock.h>
@@ -360,6 +361,74 @@ static void hotplug_disconnected_hpd_invalidates_inflight_modeset(struct kunit *
 	hotplug_expect_notification(test, connector_status_disconnected);
 }
 
+static void hotplug_edid_preserved_while_connected(struct kunit *test)
+{
+	static const u8 raw_edid[EDID_LENGTH] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+		0x1e, 0x6d, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01,
+		0x01, 0x20, 0x01, 0x03, 0x80, 0x60, 0x36, 0x78,
+		0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
+		0x0f, 0x50, 0x54, 0x21, 0x08, 0x00, 0x31, 0x40,
+		0x45, 0x40, 0x61, 0x40, 0x71, 0x40, 0x81, 0x80,
+		0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a,
+		0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c,
+		0x45, 0x00, 0xc4, 0x8e, 0x21, 0x00, 0x00, 0x1e,
+		0x00, 0x00, 0x00, 0xfc, 0x00, 0x4c, 0x47, 0x20,
+		0x54, 0x56, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20,
+		0x20, 0x20, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x18,
+		0x78, 0x1e, 0x87, 0x1e, 0x00, 0x0a, 0x20, 0x20,
+		0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36,
+	};
+	struct hotplug_fixture *fixture = test->priv;
+	const struct drm_edid *edid;
+
+	edid = drm_edid_alloc(raw_edid, sizeof(raw_edid));
+	KUNIT_ASSERT_NOT_NULL(test, edid);
+	mutex_lock(&fixture->drm->mode_config.mutex);
+	KUNIT_ASSERT_EQ(test, drm_edid_connector_update(&fixture->connector.base, edid), 0);
+	fixture->connector.drm_edid = edid;
+	mutex_unlock(&fixture->drm->mode_config.mutex);
+
+	/* Soft AV-service invalidation keeps EDID blob while connected. */
+	fixture->connector.connected = true;
+	WRITE_ONCE(fixture->connector.edid_soft_invalidation, true);
+	WRITE_ONCE(fixture->connector.edid_invalidation_pending, true);
+	dcp_hotplug(&fixture->connector.hotplug_wq);
+	KUNIT_EXPECT_NOT_NULL(test, fixture->connector.base.edid_blob_ptr);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(fixture->connector.edid_invalidation_pending));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(fixture->connector.edid_soft_invalidation));
+
+	/*
+	 * Hard invalidation (disconnect / KVM swap / route change) clears the
+	 * published EDID immediately even if connected is true again before
+	 * hotplug_wq runs.
+	 */
+	apple_connector_invalidate_edid(&fixture->connector);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(fixture->connector.edid_soft_invalidation));
+	dcp_hotplug(&fixture->connector.hotplug_wq);
+	KUNIT_EXPECT_NULL(test, fixture->connector.base.edid_blob_ptr);
+	KUNIT_EXPECT_NULL(test, fixture->connector.drm_edid);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(fixture->connector.edid_invalidation_pending));
+
+	/* True disconnect also clears a pending soft invalidation immediately. */
+	edid = drm_edid_alloc(raw_edid, sizeof(raw_edid));
+	KUNIT_ASSERT_NOT_NULL(test, edid);
+	mutex_lock(&fixture->drm->mode_config.mutex);
+	KUNIT_ASSERT_EQ(test, drm_edid_connector_update(&fixture->connector.base, edid), 0);
+	fixture->connector.drm_edid = edid;
+	mutex_unlock(&fixture->drm->mode_config.mutex);
+	WRITE_ONCE(fixture->connector.edid_soft_invalidation, true);
+	WRITE_ONCE(fixture->connector.edid_invalidation_pending, true);
+	fixture->connector.connected = false;
+	dcp_hotplug(&fixture->connector.hotplug_wq);
+	KUNIT_EXPECT_NULL(test, fixture->connector.base.edid_blob_ptr);
+	KUNIT_EXPECT_NULL(test, fixture->connector.drm_edid);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(fixture->connector.edid_invalidation_pending));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(fixture->connector.edid_soft_invalidation));
+}
+
 static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_route_failure_notify),
 	KUNIT_CASE(hotplug_route_failure_typec_active_crtc),
@@ -375,6 +444,7 @@ static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_forced_digital),
 	KUNIT_CASE(hotplug_forced_off),
 	KUNIT_CASE(hotplug_without_hpd),
+	KUNIT_CASE(hotplug_edid_preserved_while_connected),
 	{ }
 };
 

@@ -694,7 +694,7 @@ static void __attribute__((unused)) rate_dev_dbg(const void *dev, const char *fm
 struct work_struct { unsigned scheduled; };
 struct drm_edid { u8 data[256]; };
 struct apple_connector {
-    void *dcp; bool connected, drm_edid_firmware_derived, edid_invalidation_pending;
+    void *dcp; bool connected, drm_edid_firmware_derived, edid_invalidation_pending, edid_soft_invalidation;
     u64 drm_edid_generation, drm_edid_service_epoch; u32 probe_max_y;
     const struct drm_edid *drm_edid;
     struct { int registration_state; } base;
@@ -1058,6 +1058,9 @@ static void disable_work_sync(struct work_struct *w) { (void)w; }
 /* Nor 13.5, which takes the zero VRR range fallback for its internal panel. */
 #ifndef DCP_FIRMWARE_V_13_5
 #define DCP_FIRMWARE_V_13_5 (DCP_FIRMWARE_H17P + 6)
+#endif
+#ifndef DCP_FIRMWARE_V_12_3
+#define DCP_FIRMWARE_V_12_3 (DCP_FIRMWARE_H17P + 7)
 #endif
 #define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
 static void dcp_update_connector_dimensions(struct apple_dcp *d,struct drm_connector *c)

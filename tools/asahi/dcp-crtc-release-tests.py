@@ -146,7 +146,7 @@ enum drm_connector_status {
 };
 struct apple_connector {
 	struct drm_connector base;
-	bool connected, edid_invalidation_pending;
+	bool connected, edid_invalidation_pending, edid_soft_invalidation;
 	struct platform_device *dcp;
 	struct drm_encoder *port_encoder;
 	struct work_struct hotplug_wq, bl_sync_wq, release_crtc_wq;

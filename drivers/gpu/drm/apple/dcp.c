@@ -1483,8 +1483,10 @@ void dcp_firmware_metadata_hotplug(struct apple_dcp *dcp, bool connected)
 		dcp->rate_proof.sequence++;
 		dcp->rate_proof.rate.valid = false;
 		dcp->rate_proof.lanes.valid = false;
-		if (con && READ_ONCE(con->dcp) == to_platform_device(dcp->dev))
+		if (con && READ_ONCE(con->dcp) == to_platform_device(dcp->dev)) {
+			WRITE_ONCE(con->edid_soft_invalidation, false);
 			WRITE_ONCE(con->edid_invalidation_pending, true);
+		}
 		dcp_metadata_epoch_connection(&dcp->metadata.epoch,
 					      dcp->metadata.epoch.generation, false);
 		dcp->metadata.attributes_valid = false;
@@ -5287,6 +5289,7 @@ void disconnected_hpd_event(struct apple_connector *con)
 	WRITE_ONCE(con->connected, false);
 	if (pdev)
 		dcp_fabric_pmp_idle(platform_get_drvdata(pdev));
+	WRITE_ONCE(con->edid_soft_invalidation, false);
 	WRITE_ONCE(con->edid_invalidation_pending, true);
 	schedule_work(&con->hotplug_wq);
 	/* Drop the display's backlight, outside the caller's locks. */

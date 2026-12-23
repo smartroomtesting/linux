@@ -3500,10 +3500,20 @@ static void dcp_clear_connector_edid(struct apple_connector *connector)
 
 static void dcp_consume_edid_invalidation(struct apple_connector *connector)
 {
+	bool soft;
+
 	lockdep_assert_held(&connector->base.dev->mode_config.mutex);
 	/* Preserve a disconnect even if the port reconnected before probing. */
-	if (xchg(&connector->edid_invalidation_pending, false))
+	if (!xchg(&connector->edid_invalidation_pending, false))
+		return;
+	soft = xchg(&connector->edid_soft_invalidation, false);
+	if (soft && READ_ONCE(connector->connected)) {
+		drm_edid_free(connector->drm_edid);
+		connector->drm_edid = NULL;
+		connector->drm_edid_firmware_derived = false;
+	} else {
 		dcp_clear_connector_edid(connector);
+	}
 }
 
 /*
@@ -3996,12 +4006,11 @@ void dcp_hotplug(struct work_struct *work)
 	reasons = atomic_xchg(&connector->hotplug_reasons, 0);
 	notify_only = (reasons & DCP_HOTPLUG_ROUTE_FAILURE) &&
 		      !(reasons & DCP_HOTPLUG_READY);
-	scoped_guard(mutex, &connector->base.dev->mode_config.mutex)
-		dcp_consume_edid_invalidation(connector);
 
 	pdev = READ_ONCE(connector->dcp);
 	if (!pdev) {	/* a Type-C port unrouted after this was queued */
 		scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
+			dcp_consume_edid_invalidation(connector);
 			if (!READ_ONCE(connector->dcp) && connector->drm_edid_firmware_derived) {
 				drm_edid_connector_update(&connector->base, NULL);
 				connector->drm_edid_firmware_derived = false;
@@ -4035,8 +4044,9 @@ void dcp_hotplug(struct work_struct *work)
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
 		if (READ_ONCE(connector->dcp) == pdev)
 			dcp_update_connector_dimensions(dcp, &connector->base);
-		if (!READ_ONCE(connector->connected))
-			dcp_clear_connector_edid(connector);
+		if (!READ_ONCE(connector->connected) ||
+		    !READ_ONCE(connector->edid_soft_invalidation))
+			dcp_consume_edid_invalidation(connector);
 	}
 	dcp_hotplug_retrain_note(dcp, READ_ONCE(connector->connected));
 
@@ -5008,7 +5018,8 @@ int dcp_get_modes(struct drm_connector *connector)
 	u16 min_vfreq = 0, max_vfreq = 0;
 	bool vrr_capable = false, adaptive, fw27_panel;
 	u32 low, high;
-	bool physical_edid;
+	bool physical_edid, soft_edid_refresh;
+	bool terminal_edid_err = false;
 	bool pending_180hz = false, published_180hz = false;
 	enum dcp_notch_policy effective;
 	bool full_fits;
@@ -5016,10 +5027,9 @@ int dcp_get_modes(struct drm_connector *connector)
 	u64 service_epoch = 0;
 	unsigned int i;
 
-	dcp_consume_edid_invalidation(apple_connector);
-
 	/* A Type-C port has no pipeline while the fabric is moving it. */
 	if (!pdev) {
+		dcp_consume_edid_invalidation(apple_connector);
 		if (apple_connector->drm_edid_firmware_derived) {
 			drm_edid_connector_update(connector, NULL);
 			apple_connector->drm_edid_firmware_derived = false;
@@ -5032,6 +5042,8 @@ int dcp_get_modes(struct drm_connector *connector)
 		struct drm_display_mode fixed, free;
 		bool preferred;
 		int n = 0;
+
+		dcp_consume_edid_invalidation(apple_connector);
 
 		if (iomfb_m4_get_mode(dcp, &fixed))
 			return 0;
@@ -5086,6 +5098,10 @@ int dcp_get_modes(struct drm_connector *connector)
 
 	physical_edid = dcp_is_ext26(dcp) || dcp->hw.iomfb_method_profile ==
 		DCP_IOMFB_METHODS_H17P_EXTERNAL;
+	soft_edid_refresh = !physical_edid &&
+		(dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
+		 dcp->fw_compat == DCP_FIRMWARE_V_13_5) &&
+		READ_ONCE(apple_connector->connected);
 	/* get_modes holds mode_config.mutex; HPD paths never acquire it. */
 	if (physical_edid) {
 		mutex_lock(&dcp->hpd_mutex);
@@ -5096,8 +5112,15 @@ int dcp_get_modes(struct drm_connector *connector)
 	dcp_consume_edid_invalidation(apple_connector);
 	if (apple_connector->drm_edid &&
 	    (!dcpavserv_edid_service_current(dcp, apple_connector->drm_edid_service_epoch) ||
-	     (physical_edid && apple_connector->drm_edid_generation != edid_generation)))
-		dcp_clear_connector_edid(apple_connector);
+	     (physical_edid && apple_connector->drm_edid_generation != edid_generation))) {
+		if (soft_edid_refresh) {
+			drm_edid_free(apple_connector->drm_edid);
+			apple_connector->drm_edid = NULL;
+			apple_connector->drm_edid_firmware_derived = false;
+		} else {
+			dcp_clear_connector_edid(apple_connector);
+		}
+	}
 	if (physical_edid) {
 		if (!dcpavserv_edid_current(dcp, edid_generation)) {
 			dcp_clear_connector_edid(apple_connector);
@@ -5136,7 +5159,15 @@ int dcp_get_modes(struct drm_connector *connector)
 		if (!IS_ERR_OR_NULL(edid) &&
 		    !dcpavserv_edid_service_current(dcp, service_epoch)) {
 			drm_edid_free(edid);
-			dcp_clear_connector_edid(apple_connector);
+			if (soft_edid_refresh &&
+			    (!READ_ONCE(apple_connector->edid_invalidation_pending) ||
+			     READ_ONCE(apple_connector->edid_soft_invalidation))) {
+				drm_edid_free(apple_connector->drm_edid);
+				apple_connector->drm_edid = NULL;
+				apple_connector->drm_edid_firmware_derived = false;
+			} else {
+				dcp_clear_connector_edid(apple_connector);
+			}
 			goto edid_done;
 		}
 		/* Retirement may have queued cleanup while this request waited. */
@@ -5156,7 +5187,7 @@ int dcp_get_modes(struct drm_connector *connector)
 			 * for an external display while its link is down;
 			 * do not report that on every mode probe.
 			 */
-			if (PTR_ERR(edid) == -ENODEV)
+			if (PTR_ERR(edid) == -ENODEV) {
 				dev_dbg(dcp->dev, "no EDID source\n");
 			/*
 			 * After resume the firmware publishes the AV service
@@ -5164,11 +5195,15 @@ int dcp_get_modes(struct drm_connector *connector)
 			 * read then without data; probe again once it has read
 			 * the sink.
 			 */
-			else if (PTR_ERR(edid) == -ENODATA &&
-				 dcpavserv_edid_retry(dcp, service_epoch))
-				dev_dbg(dcp->dev, "sink EDID not read yet, probing again\n");
-			else
+			} else if ((PTR_ERR(edid) == -ENODATA ||
+				    PTR_ERR(edid) == -ETIMEDOUT) &&
+				   dcpavserv_edid_retry(dcp, service_epoch)) {
+				dev_dbg(dcp->dev, "sink EDID not read yet (%pe), probing again\n",
+					edid);
+			} else {
+				terminal_edid_err = true;
 				dev_warn(dcp->dev, "copy_edid failed: %pe\n", edid);
+			}
 		} else {
 			dcpavserv_edid_retry_reset(dcp);
 			drm_edid_free(apple_connector->drm_edid);
@@ -5255,7 +5290,8 @@ int dcp_get_modes(struct drm_connector *connector)
 		} else {
 			if (panel && nr_modes)
 				dev_dbg(dcp->dev, "panel EDID generation failed: %pe\n", derived);
-			if (apple_connector->drm_edid_firmware_derived) {
+			if (apple_connector->drm_edid_firmware_derived ||
+			    terminal_edid_err) {
 				drm_edid_connector_update(connector, NULL);
 				apple_connector->drm_edid_firmware_derived = false;
 			}

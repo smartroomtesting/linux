@@ -23,6 +23,7 @@ void apple_connector_edid_init(struct apple_connector *connector)
 {
 	connector->edid_live = false;
 	connector->edid_invalidation_pending = false;
+	connector->edid_soft_invalidation = false;
 }
 
 /*
@@ -31,8 +32,10 @@ void apple_connector_edid_init(struct apple_connector *connector)
  */
 void apple_connector_invalidate_edid(struct apple_connector *connector)
 {
-	if (connector)
+	if (connector) {
+		WRITE_ONCE(connector->edid_soft_invalidation, false);
 		WRITE_ONCE(connector->edid_invalidation_pending, true);
+	}
 }
 
 void apple_connector_edid_set_live(struct apple_connector *connector, bool live)

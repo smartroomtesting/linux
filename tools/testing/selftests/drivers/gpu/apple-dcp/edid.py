@@ -50,6 +50,8 @@ static void bitmap_release_region(unsigned long *p,unsigned int bit,int order) {
 #define dev_info_ratelimited(...) do { diagnostic_information++; } while (0)
 
 static unsigned diagnostic_errors,diagnostic_information,legacy_publishes;
+#define DCP_FIRMWARE_V_12_3 12
+#define DCP_FIRMWARE_V_13_5 13
 #define DCP_FIRMWARE_H17P 17
 /* The T6030 14.7 backend never matches these H17P scenarios. */
 #define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
@@ -103,7 +105,7 @@ struct apple_epic_service {
 /* v27_closed_teardown: set only by a J714s firmware 27 sleep; j516s_panel_service only by a T6030 one. */
 #define wake_up_all(q) ((void)(q))
 struct apple_dcp_afkep { u8 *command_tags;bool lock,stopping;void *wq;struct work_struct service_work;int compact_orphan_wq;unsigned int *late_reply_work;struct apple_dcp *dcp;const struct apple_epic_service_ops *ops,*unmatched_ops;bool wire_v2,inline_v2,match_epic_name,v27_closed_teardown,j516s_panel_service;u32 endpoint;unsigned int num_channels;int service_wq;struct apple_epic_service services[AFK_MAX_CHANNEL]; };
-struct apple_connector { void *dcp;bool connected,edid_invalidation_pending;struct { int registration_state; } base;unsigned int hotplug_wq; };
+struct apple_connector { void *dcp;bool connected,edid_invalidation_pending,edid_soft_invalidation;struct { int registration_state; } base;unsigned int hotplug_wq; };
 struct apple_dcp {
     bool dptx_tunnel;
     void *dev;int fw_compat;struct apple_dcp_afkep *dcpavservep,*dptxep;struct apple_connector *connector;
@@ -417,14 +419,36 @@ static void repeated_announcements(void)
     assert(legacy_publishes==1);
     assert(d.dcpavserv.service==legacy && legacy->users==1);dpavservep_detach(&d);
     assert(dcpdpserv_prepare(legacy,"dcpdp-service-epic",native_class,0)==0);
-    /* After a legacy start without a sink the first announcement re-probes once; a later one (resume) does not. */
+    /* After a legacy start without a sink the first announcement re-probes once; a later one (resume) does not on non-12.3/13.5 firmware. */
     unsigned int probes=con.hotplug_wq;
     legacy=prepare(13,0,name,native_class);assert(legacy);
     d.dcpavserv.late_notify=true;d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
     assert(d.dcpavserv.service==legacy && !d.dcpavserv.late_notify && con.hotplug_wq==probes+1);dpavservep_detach(&d);
     legacy=prepare(13,0,name,native_class);assert(legacy);probes=con.hotplug_wq; /* detach may queue its own probe */
     d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
-    assert(d.dcpavserv.service==legacy && con.hotplug_wq==probes);dpavservep_detach(&d);
+    assert(d.dcpavserv.service==legacy && con.hotplug_wq==probes);
+    /* Non-12.3/13.5 legacy teardown keeps late_notify false and uses hard invalidation. */
+    con.edid_invalidation_pending=false;con.edid_soft_invalidation=false;
+    legacy->enabled=false;legacy->torndown=true;dcpavserv_teardown(legacy);
+    assert(!d.dcpavserv.late_notify && con.edid_invalidation_pending && !con.edid_soft_invalidation);
+    /* DCP 13.5 teardown re-arms late_notify and marks soft invalidation while connected. */
+    d.fw_compat=DCP_FIRMWARE_V_13_5;
+    legacy=prepare(13,0,name,native_class);assert(legacy);
+    d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+    con.edid_invalidation_pending=false;con.edid_soft_invalidation=false;con.connected=true;
+    legacy->enabled=false;legacy->torndown=true;dcpavserv_teardown(legacy);
+    assert(d.dcpavserv.late_notify && con.edid_invalidation_pending && con.edid_soft_invalidation);
+    /* A second AV teardown before get_modes preserves soft invalidation. */
+    legacy=prepare(13,0,name,native_class);assert(legacy);probes=con.hotplug_wq;
+    d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+    assert(d.dcpavserv.service==legacy && !d.dcpavserv.late_notify && con.hotplug_wq==probes+1);
+    legacy->enabled=false;legacy->torndown=true;dcpavserv_teardown(legacy);
+    assert(d.dcpavserv.late_notify && con.edid_invalidation_pending && con.edid_soft_invalidation);
+    legacy=prepare(13,0,name,native_class);assert(legacy);probes=con.hotplug_wq;
+    d.typec_generation++;afk_service_publish(legacy);dcpavserv_init(legacy,name,native_class,0);
+    assert(d.dcpavserv.service==legacy && !d.dcpavserv.late_notify && con.hotplug_wq==probes+1);
+    dpavservep_detach(&d);assert(!con.edid_soft_invalidation);
+    d.fw_compat=DCP_FIRMWARE_H17P;
     ep.wire_v2=true;ep.endpoint=0x2a;d.external_physically_absent=false;
     announce(U16_MAX,name,native_class,U16_MAX);assert(d.dcpavserv.service && d.dcpavserv.service->channel==U16_MAX);
     dpavservep_detach(&d);
@@ -724,6 +748,8 @@ static void schedule_work(int *p) { (*p)++; }
 #define dev_warn_ratelimited(...) ((void)0)
 #define trace_dcp_recv_msg(...) ((void)0)
 #define DCP_IOMFB_METHODS_H17P_EXTERNAL 2
+#define DCP_FIRMWARE_V_12_3 12
+#define DCP_FIRMWARE_V_13_5 13
 #define DCP_FIRMWARE_H17P 2
 /* The 14.7 open-before-EDID handshake is for T6030 external processors only. */
 #define DCP_FIRMWARE_V_14_7 (DCP_FIRMWARE_H17P + 1)
@@ -739,7 +765,7 @@ static void schedule_work(int *p) { (*p)++; }
 #define DPTX_CONTROLLER_ENDPOINT 0x24
 #define IOMFB_ENDPOINT 0x37
 struct apple_dcp;
-struct apple_connector { void *dcp; struct { int registration_state; } base; bool connected, edid_invalidation_pending; int hotplug_wq; };
+struct apple_connector { void *dcp; struct { int registration_state; } base; bool connected, edid_invalidation_pending, edid_soft_invalidation; int hotplug_wq; };
 struct apple_dcp_afkep { struct apple_dcp *dcp; u8 endpoint; bool wire_v2; };
 struct apple_epic_service { struct apple_dcp_afkep *ep; unsigned int users; bool enabled,torndown; struct { u64 generation,epoch; } admission; void *cookie; unsigned int channel; };
 struct apple_dcp {
@@ -995,6 +1021,8 @@ typedef int atomic_t;
 #define dev_warn_ratelimited(...) ((void)0)
 #define dev_dbg_ratelimited(...) ((void)0)
 #define trace_dcp_recv_msg(...) ((void)0)
+#define DCP_FIRMWARE_V_12_3 12
+#define DCP_FIRMWARE_V_13_5 13
 #define DCP_FIRMWARE_H17P 2
 /* The H17P external processor is not a desktop 26.6 one. */
 #define DCP_FIRMWARE_V_26_6_DESKTOP (DCP_FIRMWARE_H17P + 3)

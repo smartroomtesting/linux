@@ -59,6 +59,13 @@ struct apple_connector {
 	const struct drm_edid *drm_edid;
 	bool drm_edid_firmware_derived;
 	bool edid_invalidation_pending;
+	/*
+	 * Set only by legacy DCP 12.3/13.5 AV-service teardown on an unbroken
+	 * connection: forces a fresh EDID read without wiping the published
+	 * DRM EDID property to 0 bytes mid-rebind. Any disconnect, unplug,
+	 * route change, or detach clears this to enforce hard invalidation.
+	 */
+	bool edid_soft_invalidation;
 	/* The sink is live on this pipeline; a change invalidates its EDID. */
 	bool edid_live;
 	u64 drm_edid_generation;

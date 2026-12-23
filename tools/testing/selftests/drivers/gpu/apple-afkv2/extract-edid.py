@@ -95,6 +95,8 @@ int main(void)
  /* Its max_size echo must match the request, and the EDID must be whole blocks. */
  afkv2_put64(fixture,EDID_BUF_SIZE-1);
  e=dcpavserv_read_edid_legacy(&service);assert(IS_ERR(e));
+ afkv2_put64(fixture,EDID_BUF_SIZE);afkv2_put64(fixture+32,0);
+ e=dcpavserv_read_edid_legacy(&service);assert(e==ERR_PTR(-ENODATA));
  afkv2_put64(fixture,EDID_BUF_SIZE);afkv2_put64(fixture+32,8+200);
  e=dcpavserv_read_edid_legacy(&service);assert(IS_ERR(e));
  afkv2_put64(fixture+32,8+128);

@@ -227,13 +227,22 @@ static void dcpavserv_init(struct apple_epic_service *service, const char *name,
 }
 
 /* Defer DRM cleanup: AFK callbacks must not take mode_config.mutex. */
-static void dcpavserv_invalidate_edid(struct apple_dcp *dcp)
+static void dcpavserv_invalidate_edid(struct apple_dcp *dcp, bool soft)
 {
 	struct apple_connector *connector = READ_ONCE(dcp->connector);
 
 	lockdep_assert_held(&dcp->dcpavserv.lock);
 	if (!connector || READ_ONCE(connector->dcp) != to_platform_device(dcp->dev))
 		return;
+	if (soft &&
+	    (dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
+	     dcp->fw_compat == DCP_FIRMWARE_V_13_5) &&
+	    READ_ONCE(connector->connected) &&
+	    (!READ_ONCE(connector->edid_invalidation_pending) ||
+	     READ_ONCE(connector->edid_soft_invalidation)))
+		WRITE_ONCE(connector->edid_soft_invalidation, true);
+	else
+		WRITE_ONCE(connector->edid_soft_invalidation, false);
 	WRITE_ONCE(connector->edid_invalidation_pending, true);
 	if (!READ_ONCE(dcp->quiescing) &&
 	    READ_ONCE(connector->base.registration_state) == DRM_CONNECTOR_REGISTERED)
@@ -254,7 +263,11 @@ static void dcpavserv_teardown(struct apple_epic_service *service)
 		/* A removed instance took its open with it. */
 		dcp->dcpavserv.opened = NULL;
 		dcp->dcpavserv.opened_epoch = 0;
-		dcpavserv_invalidate_edid(dcp);
+		if (!service->ep->wire_v2 &&
+		    (dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
+		     dcp->fw_compat == DCP_FIRMWARE_V_13_5))
+			dcp->dcpavserv.late_notify = true;
+		dcpavserv_invalidate_edid(dcp, !service->ep->wire_v2);
 		reinit_completion(&dcp->dcpavserv.enable_completion);
 		owned = true;
 	}
@@ -279,7 +292,7 @@ void dpavservep_detach(struct apple_dcp *dcp)
 	if (service) {
 		dcp_hdr_service_unbind(service);
 		afk_service_retire(service);
-		dcpavserv_invalidate_edid(dcp);
+		dcpavserv_invalidate_edid(dcp, false);
 	}
 	mutex_unlock(&dcp->dcpavserv.lock);
 	cancel_work_sync(&dcp->dcpavserv.close_wq);
@@ -601,6 +614,8 @@ static const struct drm_edid *dcpavserv_read_edid_legacy(struct apple_epic_servi
 
 	/* Only complete EDID blocks within the received reply may be copied. */
 	data_size = le64_to_cpu(resp->used_size);
+	if (!data_size)
+		return ERR_PTR(-ENODATA);
 	if (data_size < EDID_LEADING_DATA_SIZE + EDID_BLOCK_SIZE ||
 	    data_size > edid_buf_size || data_size > reply_size - sizeof(*resp))
 		return ERR_PTR(-EIO);
@@ -760,6 +775,10 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_dcp *dcp, u64 generation
 			open = true;
 		}
 	}
+	if (!service && dcp->dcpavservep && !dcp->dcpavservep->wire_v2 &&
+	    (dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
+	     dcp->fw_compat == DCP_FIRMWARE_V_13_5))
+		dcp->dcpavserv.late_notify = true;
 	mutex_unlock(&dcp->dcpavserv.lock);
 	if (!service)
 		return ERR_PTR(-ENODEV);

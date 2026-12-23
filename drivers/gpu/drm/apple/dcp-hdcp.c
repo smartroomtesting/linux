@@ -1094,12 +1094,12 @@ static const struct apple_epic_service_ops dcp_hdcp_service_ops[] = {
 /* The DP device endpoint when this file starts it: the sink's services. */
 static const struct apple_epic_service_ops dcp_hdcp_other_ops = {
 	.name = "*",
+	.reusable = true,
 	.init = dcp_hdcp_other_init,
 };
 
 static const struct apple_epic_service_ops dcp_hdcp_dpdev_ops[] = {
 	DCP_HDCP_RELAY_OPS,
-	{ .name = "*", .init = dcp_hdcp_other_init },
 	{},
 };
 
@@ -1152,6 +1152,19 @@ dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
  */
 static const u8 dcp_hdcp_if_endpoints[] = { AV_AUDIO_ENDPOINT_DESKTOP, DPTX_HDCP_ENDPOINT };
 
+static const struct apple_epic_service_ops *
+dcp_hdcp_unmatched_ops(const struct apple_dcp *dcp,
+		       const struct apple_dcp_afkep *ep, u8 endpoint)
+{
+	if (endpoint != DPDEV_ENDPOINT || ep->wire_v2)
+		return NULL;
+	if (dcp->hw.afk_announced_names ||
+	    dcp->fw_compat == DCP_FIRMWARE_V_12_3 ||
+	    dcp->fw_compat == DCP_FIRMWARE_V_13_5)
+		return &dcp_hdcp_other_ops;
+	return NULL;
+}
+
 static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endpoint,
 						  const struct apple_epic_service_ops *ops,
 						  struct apple_dcp_afkep **slot, const char *what)
@@ -1168,8 +1181,7 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 		return NULL;
 	}
 	ep->debugfs_entry = dcp->ep_debugfs[endpoint - 0x20];
-	if (dcp->hw.afk_announced_names && endpoint == DPDEV_ENDPOINT)
-		ep->unmatched_ops = &dcp_hdcp_other_ops;
+	ep->unmatched_ops = dcp_hdcp_unmatched_ops(dcp, ep, endpoint);
 	ep->match_epic_name = ops == dcp_hdcp_dpdev_v27_ops;
 	/* Routed before the start: afk_start() waits for the firmware's answer. */
 	WRITE_ONCE(*slot, ep);

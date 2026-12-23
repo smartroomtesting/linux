@@ -472,6 +472,37 @@ static void glue_dpdev_endpoint(struct kunit *test)
 		relay |= ops->init == dcp_hdcp_relay_init;
 	}
 	KUNIT_EXPECT_TRUE(test, relay);
+
+	/* Unmatched DPDEV services bind on DCP 12.3/13.5 and announced-name lines only. */
+	{
+		struct apple_dcp dcp = { .fw_compat = DCP_FIRMWARE_V_13_5 };
+		struct apple_dcp_afkep ep = {};
+
+		ops = dcp_hdcp_unmatched_ops(&dcp, &ep, DPDEV_ENDPOINT);
+		KUNIT_ASSERT_PTR_EQ(test, ops, &dcp_hdcp_other_ops);
+		KUNIT_EXPECT_TRUE(test, ops->reusable);
+		KUNIT_EXPECT_FALSE(test, ops->singleton);
+		KUNIT_EXPECT_NULL(test, dcp_hdcp_unmatched_ops(&dcp, &ep, DPTX_HDCP_ENDPOINT));
+		KUNIT_EXPECT_NULL(test, dcp_hdcp_unmatched_ops(&dcp, &ep, AV_ENDPOINT));
+
+		dcp.fw_compat = DCP_FIRMWARE_V_12_3;
+		KUNIT_EXPECT_PTR_EQ(test, dcp_hdcp_unmatched_ops(&dcp, &ep, DPDEV_ENDPOINT),
+				    &dcp_hdcp_other_ops);
+
+		/* Firmware 14.7 and 27.x wire_v2 stay unchanged. */
+		dcp.fw_compat = DCP_FIRMWARE_V_14_7;
+		KUNIT_EXPECT_NULL(test, dcp_hdcp_unmatched_ops(&dcp, &ep, DPDEV_ENDPOINT));
+
+		dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+		ep.wire_v2 = true;
+		KUNIT_EXPECT_NULL(test, dcp_hdcp_unmatched_ops(&dcp, &ep, DPDEV_ENDPOINT));
+
+		/* Announced-name endpoints (non-wire_v2) keep the catch-all. */
+		ep.wire_v2 = false;
+		dcp.hw.afk_announced_names = true;
+		KUNIT_EXPECT_PTR_EQ(test, dcp_hdcp_unmatched_ops(&dcp, &ep, DPDEV_ENDPOINT),
+				    &dcp_hdcp_other_ops);
+	}
 }
 
 static struct kunit_case dcp_hdcp_glue_cases[] = {
